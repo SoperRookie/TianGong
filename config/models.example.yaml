@@ -30,8 +30,8 @@ models:
     output_price: 50
     temperature: 1
     reasoning_effort: medium   # 推理型模型：拆解 / 评审阶段自动提升到 high
-    max_tokens: 32768
-    timeout: 300
+    max_tokens: 65536   # 推理与正文共用这个额度（模型上限 128000）；长需求单个分片正文就有 2–3 万 token，32768 会被推理挤占到没有正文
+    timeout: 600   # 输出上限调大后单次调用可能超过 5 分钟（实测 astra 出 3.2 万 token 约 280 秒）
     fallbacks: [gpt-6-sol, gpt-6-luna]
 
   # 默认模型：GPT-6 中档，性价比最高（「均衡」组合：生成、评审、图片理解全走它，单任务约 $0.96，
@@ -46,8 +46,8 @@ models:
     output_price: 10
     temperature: 1
     reasoning_effort: medium   # 推理型模型：拆解 / 评审阶段自动提升到 high
-    max_tokens: 32768
-    timeout: 300
+    max_tokens: 65536
+    timeout: 600
     fallbacks: [gpt-6-luna, gpt-5.4]
 
   # 低价档：降级备用与大批量小任务
@@ -61,8 +61,8 @@ models:
     output_price: 0.5
     temperature: 1
     reasoning_effort: medium   # 推理型模型：拆解 / 评审阶段自动提升到 high
-    max_tokens: 32768
-    timeout: 180
+    max_tokens: 65536
+    timeout: 300
     fallbacks: [gpt-5.4-nano]
 
   # 5.4 系：唯一可用低温度（0.3）的一代，需要更稳定输出时可指定
@@ -75,7 +75,7 @@ models:
     input_price: 2.5      # 美元 / 百万 token，AI 中心据此折算费用与预算余额
     output_price: 15
     temperature: 0.3
-    max_tokens: 16384
+    max_tokens: 32768   # 降级兜底时要装得下一个分片的拆解正文（模型上限 128000）
     timeout: 300
     fallbacks: [gpt-5.4-nano]
 
