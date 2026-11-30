@@ -106,6 +106,8 @@ _RULES: list[tuple[str, re.Pattern, str, str]] = [(m, re.compile(p), k, a) for m
     ("PUT", r"^/api/v1/analysis-eval/samples/(?P<target>[^/]+)$", "requirement", "修订评测标准答案"),
     ("DELETE", r"^/api/v1/analysis-eval/samples/(?P<target>[^/]+)$", "requirement", "删除评测样本"),
     ("POST", r"^/api/v1/requirements/(?P<target>[^/]+)/questions$", "requirement", "补充待确认事项"),
+    ("POST", r"^/api/v1/requirements/(?P<target>[^/]+)/questions/reassess$", "ai", "重新评估待确认事项"),
+    ("POST", r"^/api/v1/requirements/(?P<target>[^/]+)/questions/confirm-suggested$", "requirement", "批量采纳并确认待确认事项"),
     ("POST", r"^/api/v1/requirements/(?P<target>[^/]+)/questions/[^/]+$", "requirement", "确认待确认事项"),
     ("POST", r"^/api/v1/requirements/(?P<target>[^/]+)/design$", "ai", "发起测试设计"),
     ("POST", r"^/api/v1/tasks$", "ai", "创建生成任务"),
