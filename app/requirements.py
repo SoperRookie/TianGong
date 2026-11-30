@@ -64,6 +64,9 @@ class RequirementStore:
             if item.get("extracting"):
                 item["extracting"] = False
                 dirty = True
+            if (item.get("questions_assess") or {}).get("status") == "running":
+                item["questions_assess"] = {**item["questions_assess"], "status": "failed", "error": "服务重启导致评估中断，请重新评估"}
+                dirty = True
             if item.get("analyzing"):   # 后台 AI 分析遇服务重启：同样不能永远停在「分析中」
                 item["analyzing"], item["analysis_error"] = None, "服务重启导致分析中断，请重新分析"
                 dirty = True
@@ -839,6 +842,32 @@ class RequirementStore:
             _q_log(q, "AI 推荐答案", by, f"{s['answer']}（{s.get('basis', '')}{'·引文未核验' if s.get('unverified') else ''}，置信度{s.get('confidence', '中')}）")
             n += 1
         if n:
+            self._persist(item)
+        return item, n
+
+    def set_questions_assess(self, req_id: str, state: dict | None) -> dict:
+        """待确认事项「重新评估」的状态：{status: running / done / failed, by, at, ...结果或 error}。"""
+        item = self._get_alive(req_id)
+        item["questions_assess"] = state
+        self._persist(item)
+        return item
+
+    def confirm_suggested(self, req_id: str, q_ids: list[str], operator: str | None = None) -> tuple[dict, int]:
+        """批量采纳：把选中的未确认事项按各自的 AI 推荐答案记为已确认（一次落库）；没有推荐答案 / 已确认的跳过。返回 (需求, 确认几条)。"""
+        item = self._get_alive(req_id)
+        want, n = set(q_ids), 0
+        for q in item["questions"]:
+            s = q.get("suggested_answer") or {}
+            answer = str(s.get("answer") or "").strip()
+            if q["q_id"] not in want or q["status"] != "open" or not answer:
+                continue
+            q.pop("inherited", None); q.pop("suggested", None); q.pop("suggested_answer", None)
+            q.update({"status": "confirmed", "answer": answer, "by": operator, "at": _now()})
+            _q_log(q, "确认", operator, f"{answer}（重新评估后批量采纳 AI 推荐，依据：{s.get('basis', '')}"
+                                        f"{'，引文：' + s['evidence'] if s.get('evidence') else ''}）")
+            n += 1
+        if n:
+            self._refresh_status(item)
             self._persist(item)
         return item, n
 

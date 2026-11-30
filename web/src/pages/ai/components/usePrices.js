@@ -63,6 +63,7 @@ export function resumeLabel(t) {
 }
 export function resumeHint(t) {
   const r = t.resume || {}
+  if (r.mode === 'resume' && r.kept_chunks && !r.analysis_kept) return `已完成 ${r.kept_chunks} 个分片的拆解，继续时只重跑失败的分片`
   if (r.mode === 'resume') return `已完成${r.analysis_kept ? '拆解' : ''}${r.kept_modules?.length ? `与 ${r.kept_modules.length} 个模块（${r.kept_modules.join('、')}）` : ''}，继续时不重做`
   if (r.mode === 'fill') return `只重新生成失败的 ${r.failed_modules?.length || 0} 个模块，其余用例与审核状态不变`
   if (r.mode === 'restore') return '已完成任务上的增量生成被中断：恢复后已生成的用例与审核原样，新通过的测试点在「测试点审核」页再点生成'
@@ -70,7 +71,7 @@ export function resumeHint(t) {
 }
 export function retryToast(r) {
   return r.mode === 'fill' ? `已开始补全 ${(r.failed_modules || []).length} 个模块`
-    : r.mode === 'resume' ? `已从断点继续（保留 ${(r.kept_modules || []).length} 个已完成模块）`
+    : r.mode === 'resume' ? (r.kept_chunks && !(r.kept_modules || []).length ? `已从断点继续（保留 ${r.kept_chunks} 个已拆解分片）` : `已从断点继续（保留 ${(r.kept_modules || []).length} 个已完成模块）`)
     : r.mode === 'restore' ? `已恢复为已完成${r.pending_points ? `，${r.pending_points} 条新通过的测试点待生成` : ''}`
     : '已重新提交，后台执行中'
 }

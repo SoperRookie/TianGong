@@ -2,8 +2,9 @@
 /*
  ④ 待确认事项：页签全部 / 必须待办 / 建议待办 / 已确认；AI 推荐答案预填（POST /questions/suggest）；采纳回分析（POST /questions/{q}/adopt）；
  回答 / 重新打开（POST /questions/{q}）；调级（PUT /questions/{q}/level）；补充新增（POST /questions）；澄清记录抽屉；批量采纳并确认已选。
+ 重新评估（POST /questions/reassess，后台跑、轮询 questions_assess）：补充了规则后按最新材料把未确认事项重过一遍，材料里有逐字依据的列出来一键确认（POST /questions/confirm-suggested）。
 */
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { api } from '@/api/client'
 import { useUiStore } from '@/stores/ui'
 import { fmtTime } from '@/utils/format'
@@ -40,6 +41,33 @@ async function suggest() {
   suggesting.value = true
   try { const x = await api.post(`${base.value}/suggest`, {}); ui.toast(`已给 ${x.suggested} 条事项拟了推荐答案（预填在结论框，点「确认」才算）`, { kind: x.suggested ? 'ok' : 'warn' }); emit('reload') } catch (e) { ui.error(e) } finally { suggesting.value = false }
 }
+// 重新评估：补充了规则（人工补充 / 改整理稿 / 确认了别的事项）后，按最新材料把未确认事项重过一遍
+const qa = computed(() => props.r.questions_assess || null), assessing = computed(() => qa.value?.status === 'running')
+const starting = ref(false), started = ref(false), resOpen = ref(false), picked = ref(new Set()), confirming = ref(false)
+const sa = q => q.suggested_answer || null
+const isBacked = q => q.status === 'open' && !!sa(q)?.answer && sa(q).basis === '原文' && !sa(q).unverified
+const backed = computed(() => qs.value.filter(isBacked))
+const others = computed(() => qs.value.filter(q => q.status === 'open' && sa(q)?.answer && !isBacked(q)))
+const noAnswer = computed(() => qs.value.filter(q => q.status === 'open' && !sa(q)?.answer).length)
+function openResult() { picked.value = new Set(backed.value.map(q => q.q_id)); resOpen.value = true }
+function pickAll(rows) { const on = !rows.every(q => picked.value.has(q.q_id)), s = new Set(picked.value); rows.forEach(q => on ? s.add(q.q_id) : s.delete(q.q_id)); picked.value = s }
+function pick(q, on) { const s = new Set(picked.value); on ? s.add(q.q_id) : s.delete(q.q_id); picked.value = s }
+async function reassess() {
+  if (!await ui.confirm('重新评估待确认事项', `按最新材料（整理稿 + 人工补充说明 + 已确认结论 + 同项目历史结论）把 ${must.value.length + sugg.value.length} 项未确认事项重新过一遍：材料里已经写明答案的会列出来供一键确认，其余的更新推荐答案。会调用模型，通常需要一两分钟。`, { ok: '开始评估' })) return
+  starting.value = true
+  try { await api.post(`${base.value}/reassess`, {}); started.value = true; ui.toast('已开始重新评估，可离开页面，完成后自动刷新'); emit('reload') } catch (e) { ui.error(e) } finally { starting.value = false }
+}
+watch(assessing, (now, was) => {
+  if (!was || now || !started.value) return
+  started.value = false
+  if (qa.value?.status === 'failed') return ui.toast('重新评估失败：' + (qa.value.error || ''), { kind: 'err', duration: 6000 })
+  openResult()
+})
+async function confirmPicked() {
+  if (!picked.value.size) return
+  confirming.value = true
+  try { const x = await api.post(`${base.value}/confirm-suggested`, { q_ids: [...picked.value] }); ui.toast(`已确认 ${x.confirmed} 项`); resOpen.value = false; checked.value = new Set(); emit('reload') } catch (e) { ui.error(e) } finally { confirming.value = false }
+}
 async function add() {
   if (!form.value.question.trim()) return ui.toast('请填写事项内容', { kind: 'warn' })
   try { await api.post(base.value, { question: form.value.question.trim(), level: form.value.level, module: form.value.module.trim(), assumption: form.value.assumption.trim() }); ui.toast('已补充'); addOpen.value = false; form.value = { question: '', level: 'must', module: '', assumption: '' }; emit('reload') } catch (e) { ui.error(e) }
@@ -50,11 +78,15 @@ async function add() {
     <div><div class="panel-title">④ 待确认事项</div><div class="panel-hint">结论框预填 AI 推荐答案（原文 › 历史结论 › 行业惯例）；必须级未确认阻塞发起测试设计，建议级可带假设继续。同项目已确认结论相似度 ≥ 0.6 自动沿用。</div></div>
     <div class="row">
       <button v-if="canEdit && checked.size" type="button" class="btn success small" @click="batch">采纳并确认已选 {{ checked.size }}</button>
-      <button v-if="canAi && must.length + sugg.length" type="button" class="btn small" :disabled="suggesting" @click="suggest" title="给全部未确认事项按原文 › 历史结论 › 行业惯例各拟一个确定答案 + 依据 + 风险，预填到结论框"><span v-if="suggesting" class="spinner" /> 推荐答案</button>
+      <button v-if="canAi && must.length + sugg.length" type="button" class="btn small primary" :disabled="assessing || starting || suggesting" @click="reassess" title="补充了规则（人工补充说明 / 改整理稿 / 确认了别的事项）之后点这里：按最新材料把全部未确认事项重新过一遍，材料里已有答案的一键确认"><span v-if="assessing || starting" class="spinner" /> {{ assessing ? '评估中' : '一键重新评估' }}</button>
+      <button v-if="canAi && must.length + sugg.length" type="button" class="btn small" :disabled="suggesting || assessing" @click="suggest" title="给全部未确认事项按原文 › 历史结论 › 行业惯例各拟一个确定答案 + 依据 + 风险，预填到结论框"><span v-if="suggesting" class="spinner" /> 推荐答案</button>
       <button type="button" class="btn small" @click="logOpen = true">澄清记录</button>
-      <button v-if="canEdit" type="button" class="btn small primary" @click="addOpen = true">＋ 补充事项</button>
+      <button v-if="canEdit" type="button" class="btn small" @click="addOpen = true">＋ 补充事项</button>
     </div>
   </div>
+  <div v-if="assessing" class="information" style="margin-bottom:10px"><span class="spinner" /> <span>正在按最新材料重新评估 {{ qa.asked }} 项未确认事项，通常需要一两分钟，可离开页面，完成后自动刷新</span></div>
+  <div v-else-if="qa?.status === 'failed'" class="err-box" style="margin-bottom:10px">上次重新评估失败：{{ qa.error }}</div>
+  <div v-else-if="qa?.status === 'done' && canEdit && backed.length" class="attention" style="margin-bottom:10px">重新评估（{{ fmtTime(qa.at) }}）：{{ backed.length }} 项未确认事项在材料里已有答案，可以一键确认<button type="button" class="btn small success" @click="openResult">查看并确认</button></div>
   <TgTabs v-model="tab" :items="tabs" />
   <TgEmpty v-if="!qs.length" title="没有待确认事项" hint="AI 分析完成后，原文核验不通过的事实项与模型提出的疑问会进入这里；也可人工补充" />
   <TgEmpty v-else-if="!list.length" title="该页签没有事项" />
@@ -68,6 +100,26 @@ async function add() {
       <tbody><tr v-for="(h, i) in log" :key="i"><td class="tiny muted">{{ fmtTime(h.at) }}</td><td class="tiny">{{ h.by || '系统' }}</td><td class="tiny muted">{{ h.n }}</td><td>{{ h.question }}</td><td><b>{{ h.action }}</b></td><td class="tiny muted">{{ h.detail || '' }}</td></tr></tbody>
     </table>
   </TgDrawer>
+  <TgDialog v-model="resOpen" title="重新评估结果" wide :ok="`确认所选 ${picked.size} 项`" :ok-disabled="!picked.size || !canEdit" :busy="confirming" @ok="confirmPicked">
+    <div class="information" style="margin-bottom:12px"><span>材料里已有答案 <b>{{ backed.length }}</b> 项（引文已逐字核验，默认勾选）· 材料里没有依据、AI 按历史结论或行业惯例给出建议 <b>{{ others.length }}</b> 项（默认不勾，需要你判断）<template v-if="noAnswer"> · 没有给出答案 {{ noAnswer }} 项</template>。确认后可在「已确认」页签逐条重新打开。</span></div>
+    <TgEmpty v-if="!backed.length && !others.length" title="没有可确认的事项" hint="AI 没有给出任何推荐答案" />
+    <template v-for="[title, rows] in [['材料里已有答案', backed], ['材料里没有依据（AI 建议，请判断后再勾）', others]]" :key="title">
+      <template v-if="rows.length">
+        <div class="row" style="margin:10px 0 6px"><b>{{ title }}（{{ rows.length }}）</b>
+          <a class="link tiny right" @click="pickAll(rows)">{{ rows.every(x => picked.has(x.q_id)) ? '全不选' : '全选' }}</a></div>
+        <label v-for="q in rows" :key="q.q_id" style="display:flex;flex-wrap:nowrap;align-items:flex-start;gap:10px;padding:9px 0;border-top:1px solid #edf0f4;cursor:pointer">
+          <input type="checkbox" :checked="picked.has(q.q_id)" style="margin-top:3px;flex:none" @change="pick(q, $event.target.checked)" />
+          <div style="flex:1;min-width:0">
+            <div><span class="badge" :class="(q.level || 'must') === 'must' ? 'orange' : 'gray'">{{ (q.level || 'must') === 'must' ? '必须' : '建议' }}</span> {{ q.question }}</div>
+            <div style="margin-top:4px"><b>结论：</b>{{ sa(q).answer }}</div>
+            <div v-if="isBacked(q)" class="tiny muted" style="margin-top:3px">材料原句：「{{ sa(q).evidence }}」</div>
+            <div v-else class="tiny muted" style="margin-top:3px">依据：{{ sa(q).basis }}{{ sa(q).unverified ? '（AI 称出自原文，但引文没在材料里找到）' : '' }} · 置信度{{ sa(q).confidence }}</div>
+            <div v-if="sa(q).risk" class="tiny muted" style="margin-top:2px">风险：{{ sa(q).risk }}</div>
+          </div>
+        </label>
+      </template>
+    </template>
+  </TgDialog>
   <TgDialog v-model="addOpen" title="补充待确认事项" ok="添加" @ok="add">
     <TgField label="事项" required><textarea v-model="form.question" class="field" rows="3" placeholder="需要产品 / 开发确认的问题…" /></TgField>
     <div class="form-grid">

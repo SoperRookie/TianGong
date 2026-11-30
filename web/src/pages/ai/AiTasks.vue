@@ -118,7 +118,7 @@ const progressPct = t => t.status === 'completed' ? 100 : t.status === 'awaiting
               </td>
               <td>
                 <template v-if="t.status === 'completed'"><b>{{ num(t.case_count) }}</b> 条用例<div v-if="t.partial.length" class="sub"><span class="badge orange">部分成功</span> {{ t.partial.join('；') }}</div></template>
-                <template v-else-if="t.status === 'failed'"><span v-if="t.resume?.analysis_kept || t.resume?.kept_modules?.length" class="badge orange">拆解{{ t.resume.kept_modules?.length ? ` + ${t.resume.kept_modules.length} 模块` : '' }}已保存</span><span v-else class="muted">—</span></template>
+                <template v-else-if="t.status === 'failed'"><span v-if="t.resume?.analysis_kept || t.resume?.kept_modules?.length" class="badge orange">拆解{{ t.resume.kept_modules?.length ? ` + ${t.resume.kept_modules.length} 模块` : '' }}已保存</span><span v-else-if="t.resume?.kept_chunks" class="badge orange">{{ t.resume.kept_chunks }} 个分片已保存</span><span v-else class="muted">—</span></template>
                 <span v-else class="muted">—</span>
                 <div v-if="t.retry_count" class="sub">已重试 {{ t.retry_count }} 次</div>
               </td>

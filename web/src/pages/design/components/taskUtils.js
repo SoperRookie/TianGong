@@ -31,7 +31,8 @@ export function resumeHint(t) {
   const r = t?.resume || {}
   const parts = []
   if (t?.error_kind && ERROR_KIND_HINT[t.error_kind] && !(t.error_kind === 'cancelled' && t.status === 'completed')) parts.push(ERROR_KIND_HINT[t.error_kind])
-  if (r.mode === 'resume') parts.push(`已完成${r.analysis_kept ? '拆解' : ''}${(r.kept_modules || []).length ? `与 ${r.kept_modules.length} 个模块（${r.kept_modules.join('、')}）` : ''}，继续时不重做`)
+  if (r.mode === 'resume' && r.kept_chunks && !r.analysis_kept) parts.push(`已完成 ${r.kept_chunks} 个分片的拆解，继续时只重跑失败的分片`)
+  else if (r.mode === 'resume') parts.push(`已完成${r.analysis_kept ? '拆解' : ''}${(r.kept_modules || []).length ? `与 ${r.kept_modules.length} 个模块（${r.kept_modules.join('、')}）` : ''}，继续时不重做`)
   else if (r.mode === 'fill') parts.push('只重新生成失败的模块，其余用例与审核状态不变')
   else if (r.mode === 'restore') parts.push('已完成任务上的增量生成被中断：恢复后已生成的用例与审核原样，新通过的测试点在测试点审核页再点生成')
   else if (r.mode === 'retry') parts.push('没有可复用的检查点，将沿用原需求、模型、模板整体重跑')
@@ -39,7 +40,7 @@ export function resumeHint(t) {
 }
 export function retryToast(r) {
   return r.mode === 'fill' ? `已开始补全 ${(r.failed_modules || []).length} 个模块`
-    : r.mode === 'resume' ? `已从断点继续（保留 ${(r.kept_modules || []).length} 个已完成模块）`
+    : r.mode === 'resume' ? (r.kept_chunks && !(r.kept_modules || []).length ? `已从断点继续（保留 ${r.kept_chunks} 个已拆解分片）` : `已从断点继续（保留 ${(r.kept_modules || []).length} 个已完成模块）`)
     : r.mode === 'restore' ? `已恢复为已完成${r.pending_points ? `，${r.pending_points} 条新通过的测试点待生成` : ''}`
     : '已重新提交，后台执行中'
 }

@@ -99,3 +99,43 @@ async def test_服务重启_进行中的分析标记被清掉(client):
     app.state.requirements.set_analyzing(rid, True, by="u")
     again = RequirementStore().get(rid)
     assert not again.get("analyzing") and "重启" in again["analysis_error"]
+
+
+async def test_待确认事项重新评估_补充规则后材料里有依据的可一键确认(client):
+    from tests.test_requirements import SUGGEST_REPLY
+
+    rid = (await _new_req(client))["req_id"]
+    app.state.llm = StubLLM([ANALYSIS_REPLY])
+    v = (await client.post(f"/api/v1/requirements/{rid}/analyze", json={"review": False})).json()
+    assert v["open_questions"] == 2
+    # 第 1 条答案在材料里有逐字依据（依据 = 原文且引文核验通过），第 2 条说是原文却引不出来 → 不算
+    llm = app.state.llm = _SlowLLM([SUGGEST_REPLY])
+    resp = await client.post(f"/api/v1/requirements/{rid}/questions/reassess", json={})
+    assert resp.status_code == 200 and resp.json()["questions_assess"]["status"] == "running"
+    assert (await client.post(f"/api/v1/requirements/{rid}/questions/reassess", json={})).status_code == 409   # 进行中不重复跑
+    llm.gate.set()
+    for _ in range(150):
+        v = (await client.get(f"/api/v1/requirements/{rid}")).json()
+        if v["questions_assess"]["status"] != "running":
+            break
+        await asyncio.sleep(0.02)
+    qa = v["questions_assess"]
+    assert qa["status"] == "done" and qa["asked"] == 2 and qa["suggested"] == 2 and qa["source_backed"] == 1
+    backed = [q for q in v["questions"] if (q.get("suggested_answer") or {}).get("basis") == "原文" and not q["suggested_answer"].get("unverified")]
+    assert len(backed) == 1
+    # 一键确认：只确认传进来的、且有推荐答案的未确认事项；不存在的编号忽略
+    r = (await client.post(f"/api/v1/requirements/{rid}/questions/confirm-suggested", json={"q_ids": [backed[0]["q_id"], "nope"]})).json()
+    assert r["confirmed"] == 1 and r["requirement"]["open_questions"] == 1
+    q = next(q for q in r["requirement"]["questions"] if q["q_id"] == backed[0]["q_id"])
+    assert q["status"] == "confirmed" and q["answer"].startswith("锁定期间不允许") and "suggested_answer" not in q
+    assert q["history"][-1]["action"] == "确认" and "重新评估后批量采纳" in q["history"][-1]["detail"] and "密码错误 5 次" in q["history"][-1]["detail"]
+    again = (await client.post(f"/api/v1/requirements/{rid}/questions/confirm-suggested", json={"q_ids": [backed[0]["q_id"]]})).json()
+    assert again["confirmed"] == 0   # 已确认的不会重复处理
+    # 评估失败：原因落到状态里；同步模式直接报错
+    app.state.llm = StubLLM(["不是 JSON"] * 6)
+    assert (await client.post(f"/api/v1/requirements/{rid}/questions/reassess", json={"background": False})).status_code == 502
+    assert (await client.get(f"/api/v1/requirements/{rid}")).json()["questions_assess"]["status"] == "failed"
+    # 全部确认完 → 409
+    left = next(q["q_id"] for q in r["requirement"]["questions"] if q["status"] == "open")
+    await client.post(f"/api/v1/requirements/{rid}/questions/{left}", json={"answer": "按账号"})
+    assert (await client.post(f"/api/v1/requirements/{rid}/questions/reassess", json={})).status_code == 409
