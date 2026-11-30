@@ -131,6 +131,9 @@ def _content(case: dict) -> dict:
 
 # 输出被 max_tokens 截断或格式异常时的节点级重试次数
 _JSON_RETRIES = 1
+# 推理耗尽输出预算（没有正文）时的重试次数与降档顺序：没指定强度的按 high 处理
+_EXHAUST_RETRIES = 2
+_EFFORT_STEP_DOWN = {"xhigh": "medium", "high": "medium", "medium": "low", "low": "low"}
 
 
 async def _chat_json(llm: LLMClient, messages: list[dict], model: str | None, **overrides) -> tuple[dict, "object"]:
@@ -141,8 +144,9 @@ async def _chat_json(llm: LLMClient, messages: list[dict], model: str | None, **
     if messages and messages[0].get("role") == "system" and DATA_GUARD not in messages[0]["content"]:
         messages = [{**messages[0], "content": messages[0]["content"] + DATA_GUARD}, *messages[1:]]
     noted = dict(used_prompts.get())  # 重试时恢复 Prompt 登记，调用日志不丢版本归属
-    for attempt in range(1 + _JSON_RETRIES):
-        if attempt:
+    attempt = exhausted = 0
+    while True:
+        if attempt or exhausted:
             used_prompts.set(dict(noted))
         result = await llm.chat(messages, model=model, **overrides)
         try:
@@ -150,8 +154,19 @@ async def _chat_json(llm: LLMClient, messages: list[dict], model: str | None, **
         except LLMOutputError as e:
             last_error = e
             if result.finish_reason == "length" and not (result.content or "").strip():
-                # 推理型模型把整个输出预算花在推理上、一个字正文都没出：下一次推理长度不一样，值得原样再试一次
-                logger.warning("模型推理耗尽输出预算、没有正文（{}），重试一次", result.model_name)
+                # 推理型模型把整个输出预算花在推理上、一个字正文都没出。原样重发没用：线上实测同一分片 3 个任务 6 次调用
+                # 全部耗尽（请求相同、结果相同），所以每次重试把推理强度降一档，让出额度给正文
+                current = overrides.get("reasoning_effort")
+                lower = _EFFORT_STEP_DOWN.get(current or "high", "low")
+                if exhausted >= _EXHAUST_RETRIES or (lower == current and exhausted):
+                    last_error = LLMOutputError(
+                        f"模型（{result.model_name}）把输出额度全部用在推理上、没有产出正文，"
+                        f"已降低推理强度重试 {exhausted} 次仍然如此；请缩小分片或调大该模型的 max_tokens")
+                    break
+                exhausted += 1
+                overrides = {**overrides, "reasoning_effort": lower}
+                logger.warning("模型推理耗尽输出预算、没有正文（{}），推理强度 {} → {} 重试（第 {} 次）",
+                               result.model_name, current or "默认", lower, exhausted)
                 continue
             if result.finish_reason == "length":
                 logger.warning(
@@ -159,6 +174,9 @@ async def _chat_json(llm: LLMClient, messages: list[dict], model: str | None, **
                     "请缩小单次生成范围或调大 max_tokens", result.model_name, len(result.content),
                 )
                 break
+            if attempt >= _JSON_RETRIES:
+                break
+            attempt += 1
             logger.warning("模型输出 JSON 解析失败（{}，输出 {} 字），重试", result.model_name, len(result.content))
     raise last_error
 

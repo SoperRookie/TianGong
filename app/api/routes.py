@@ -1633,12 +1633,24 @@ async def _launch_task(
             )
             store.set_progress(task_id, progress="analyzing")
             section_terms = dict(task_context.get("terminals") or {})   # 整理稿章节 → 端（需求提取时判定；上传路径为空）
+            _rec = store.get(task_id)
+            if _rec is None:   # 同步路径预建记录：分片检查点有处可存，失败留痕也有主
+                _rec = TaskRecord(task_id=task_id, status="running", sources=sources,
+                                  context=task_context, created_by=_operator(request))
+                store.save(_rec)
+            elif not (_rec.context or {}).get("requirement"):
+                # 上传后台路径：排队记录的上下文里需求还是空的，这里补上，拆解失败后才能「继续完成」
+                _rec.context = {**(_rec.context or {}), **task_context}
+                store.save(_rec)
             analysis = await run_analysis(
                 requirement,
                 llm=request.app.state.llm,
                 model=model,
                 knowledge_cases=knowledge["cases"],
                 section_terminals=section_terms or None,
+                # 断点续跑：已跑完的端到端场景 / 分片直接复用，只重跑失败的片
+                checkpoint=((_rec.checkpoint or {}).get("analysis_run") if (resume and _rec is not None) else None) or None,
+                on_checkpoint=lambda part: _save_analysis_checkpoint(store, task_id, part),
             )
             from app.tasks.points import assign_entities
             from app.terminals import fill_point_terminals
@@ -1658,6 +1670,7 @@ async def _launch_task(
             record.status = "awaiting_confirmation"
             record.progress = "quality_check"  # 拆解已可审核，查漏/查重继续后台补充
             record.error = None
+            record.checkpoint = None   # 拆解已成功：分片检查点用完即清
             record.sources = sources
             record.analysis = analysis_data
             record.knowledge = snapshot
@@ -1788,6 +1801,27 @@ def _save_checkpoint(store, task_id: str, analysis: dict | None = None, module: 
     store.save(record)
 
 
+def _save_analysis_checkpoint(store, task_id: str, part: dict) -> None:
+    """拆解确认流程的检查点落盘：端到端场景 / 单个分片的拆解结果，存在 checkpoint["analysis_run"]；
+    某一片失败后「继续完成」只重跑失败的片（原来一片失败整个任务作废，其余分片几十万 token 白跑）。"""
+    record = store.get(task_id)
+    if record is None:
+        return
+    ck = dict(record.checkpoint or {})
+    run = dict(ck.get("analysis_run") or {})
+    if part.get("e2e"):
+        run["e2e"] = part["e2e"]
+    if part.get("chunk"):
+        c = part["chunk"]
+        chunks = dict(run.get("chunks") or {})
+        chunks[str(c["no"])] = {"sig": c["sig"], "analysis": c["analysis"]}
+        run["chunks"] = chunks
+    ck["analysis_run"] = run
+    ck["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    record.checkpoint = ck
+    store.save(record)
+
+
 _QUOTA_HINTS = ("insufficient_quota", "insufficient quota", "billing", "quota", "余额", "欠费", "credit", "hard limit",
                 "exceeded your current", "402", "payment required", "balance")
 
@@ -1848,9 +1882,12 @@ def _resume_info(record: TaskRecord) -> dict:
         resumable = bool((ctx.get("requirement") or "").strip())
         confirmed = (ctx.get("resume_stage") == "confirmed" or bool(ctx.get("confirm_points"))) \
             and bool((record.analysis or {}).get("test_points"))
-        return {"resumable": resumable, "mode": "resume" if (done or ck.get("analysis") or confirmed) else "retry",
+        run = ck.get("analysis_run") or {}   # 拆解确认流程：已跑完的分片 / 端到端场景
+        kept_chunks = len(run.get("chunks") or {})
+        return {"resumable": resumable,
+                "mode": "resume" if (done or ck.get("analysis") or confirmed or kept_chunks or run.get("e2e")) else "retry",
                 "kept_modules": done, "analysis_kept": bool(ck.get("analysis") or confirmed),
-                "failed_modules": []}
+                "kept_chunks": kept_chunks, "failed_modules": []}
     if record.status == "completed" and failed:
         return {"resumable": True, "mode": "fill", "kept_modules": [], "analysis_kept": True, "failed_modules": failed}
     return {"resumable": False, "mode": None, "kept_modules": [], "analysis_kept": False, "failed_modules": []}
@@ -1868,7 +1905,9 @@ def _queued_record(store, task_id: str, sources: list[str], context: dict, creat
 def _mark_failed(store, task_id: str, error: Exception, sources: list[str], context: dict, creator: str) -> None:
     record = store.get(task_id) or TaskRecord(task_id=task_id, sources=sources, created_by=creator)
     record.status, record.error, record.progress = "failed", str(error)[:1000], None
-    record.context = record.context or context
+    if not ((record.context or {}).get("requirement") or "").strip():
+        # 上传后台路径的排队记录上下文里需求是空的（解析前就入库）：失败时补全，否则「继续完成」409
+        record.context = {**(record.context or {}), **context}
     store.save(record)
 
 
@@ -6408,6 +6447,89 @@ async def suggest_requirement_questions(request: Request, req_id: str, body: Sug
     return {"suggested": n, "requirement": _req_view(request, item)}
 
 
+class ReassessBody(BaseModel):
+    model: str | None = None
+    background: bool = True
+
+
+def _source_backed(q: dict) -> bool:
+    """推荐答案在材料里有逐字依据（依据 = 原文且引文核验通过）：补充了规则后重新评估，这类事项可以直接确认。"""
+    s = q.get("suggested_answer") or {}
+    return q.get("status") == "open" and bool(s.get("answer")) and s.get("basis") == "原文" and not s.get("unverified")
+
+
+@router.post("/api/v1/requirements/{req_id}/questions/reassess")
+async def reassess_requirement_questions(request: Request, req_id: str, body: ReassessBody | None = None) -> dict:
+    """待确认事项重新评估：补充了规则（人工补充 / 改整理稿 / 确认了别的事项）之后，按最新材料把全部未确认事项重新过一遍，
+    每条重新拟答案 + 依据；材料里已有逐字依据的（依据 = 原文且引文核验通过）单独统计，页面可一键确认（POST …/confirm-suggested）。
+    默认后台执行：立即返回，状态在需求的 `questions_assess`（running / done / failed），页面轮询需求详情。"""
+    from app.requirements import RequirementError
+
+    item = _req(request, req_id, "requirement.ai")
+    body = body or ReassessBody()
+    app, rstore, by = request.app, request.app.state.requirements, _operator(request)
+    if (item.get("questions_assess") or {}).get("status") == "running":
+        raise HTTPException(status_code=409, detail="重新评估正在进行中，完成后再操作")
+    if item.get("analyzing"):
+        raise HTTPException(status_code=409, detail="AI 分析正在进行中，完成后再操作")
+    asked = len(rstore.open_questions(item))
+    if not asked:
+        raise HTTPException(status_code=409, detail="没有未确认的待确认事项")
+    _require_known_models(app, body.model)
+    _ai_ctx(request, project=item["project"], requirement_id=req_id, purpose="待确认事项重新评估")
+    started = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    item = rstore.set_questions_assess(req_id, {"status": "running", "by": by, "at": started, "asked": asked})
+
+    async def _job() -> dict:
+        try:
+            cur, n = await _suggest_question_answers(request, rstore.get(req_id) or item, body.model)
+            backed = [q["q_id"] for q in rstore.open_questions(cur) if _source_backed(q)]
+            done = rstore.set_questions_assess(req_id, {
+                "status": "done", "by": by, "at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "model": body.model,
+                "asked": asked, "suggested": n, "source_backed": len(backed)})
+            logger.info("需求 {} 待确认事项重新评估：{} 项未确认，{} 项有推荐，其中 {} 项材料里有逐字依据", req_id, asked, n, len(backed))
+            return done
+        except BaseException as e:
+            logger.warning("需求 {} 待确认事项重新评估失败：{}", req_id, _analysis_error(e))
+            try:
+                rstore.set_questions_assess(req_id, {"status": "failed", "by": by, "at": started, "asked": asked, "error": _analysis_error(e)})
+            except RequirementError:
+                pass   # 需求已被删除
+            raise
+
+    if body.background:
+        async def _bg() -> None:
+            try:
+                await _job()
+            except Exception:
+                pass   # 原因已落到 questions_assess.error
+
+        _spawn_bg(app, _bg())
+        request.state.audit_detail = f"重新评估 {asked} 项（后台）"
+        return _req_view(request, item)
+    try:
+        item = await _job()
+    except UnknownModelError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except (MissingAPIKeyError, LLMOutputError, AllModelsFailedError) as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    request.state.audit_detail = f"重新评估 {asked} 项，{item['questions_assess']['source_backed']} 项材料里有依据"
+    return _req_view(request, item)
+
+
+class ConfirmSuggestedBody(BaseModel):
+    q_ids: list[str] = Field(min_length=1, max_length=500)
+
+
+@router.post("/api/v1/requirements/{req_id}/questions/confirm-suggested")
+async def confirm_suggested_questions(request: Request, req_id: str, body: ConfirmSuggestedBody) -> dict:
+    """批量采纳：选中的未确认事项按各自的 AI 推荐答案记为已确认（一次落库，逐条留痕）。"""
+    _req(request, req_id, "requirement.edit")
+    item, n = request.app.state.requirements.confirm_suggested(req_id, body.q_ids, operator=_operator(request))
+    request.state.audit_detail = f"批量采纳 AI 推荐并确认 {n} 项"
+    return {"confirmed": n, "requirement": _req_view(request, item)}
+
+
 class AnalysisBatchConfirmBody(BaseModel):
     project: str | None = None
 
@@ -8502,7 +8624,7 @@ async def retry_task(request: Request, task_id: str) -> dict:
         bool(ctx.get("confirm_points")), True, extra_context=extra, resume=True,
     )
     logger.info("任务 {} 第 {} 次继续（模式 {}，已完成模块 {}）", task_id, ctx["retry_count"], info["mode"], info["kept_modules"])
-    return {**resp, "mode": info["mode"], "kept_modules": info["kept_modules"]}
+    return {**resp, "mode": info["mode"], "kept_modules": info["kept_modules"], "kept_chunks": info.get("kept_chunks", 0)}
 
 
 # ---- 我的工作台 / 全局搜索 / 覆盖追溯视图（18 章 / 21 章）----
