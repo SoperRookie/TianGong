@@ -105,6 +105,31 @@ async def _verify_chunk_blind_spots(
     return kept, resolved, trace
 
 
+def _sig(text: str) -> str:
+    """内容签名：检查点只在需求 / 分片内容没变时复用。"""
+    import hashlib
+
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _raise_chunk_failure(failed: list[tuple[int, BaseException]], total: int, saved: bool) -> None:
+    """分片拆解有失败：带上片号重新抛出。保持原异常类型（上层按类型区分输出异常 / 模型全链路失败，按文字识别欠费）。"""
+    from app.agents.json_utils import LLMOutputError
+    from app.llm.client import AllModelsFailedError
+
+    first = failed[0][1]
+    if not isinstance(first, Exception):   # 取消等：原样向上
+        raise first
+    nos = "、".join(str(i) for i, _ in failed)
+    kept = f"其余 {total - len(failed)} 片已保存，点「继续完成」只重跑失败的分片" if saved and total > len(failed) else ""
+    for i, e in failed:
+        logger.warning("分片 {}/{} 拆解失败：{}", i, total, e)
+    msg = f"第 {nos} 片（共 {total} 片）拆解失败{'，' + kept if kept else ''}：{first}"
+    if isinstance(first, (LLMOutputError, AllModelsFailedError)):
+        raise type(first)(msg) from first
+    raise first
+
+
 def _extend_enabled(extend: bool | None) -> bool:
     return get_settings().point_extension if extend is None else bool(extend)
 
@@ -165,8 +190,14 @@ async def run_analysis(
     extend: bool | None = None,
     e2e: bool | None = None,
     section_terminals: dict[str, str] | None = None,
+    checkpoint: dict | None = None,
+    on_checkpoint=None,
 ) -> AnalysisResult:
     """仅执行需求分析（拆解确认流程 F-3-3 第一阶段）；超长需求分片并行拆解后合并。
+
+    断点续跑：checkpoint = {"e2e": {...}, "chunks": {片号: {"sig", "analysis"}}}——已跑完的端到端场景与分片直接复用
+    （按内容签名核对，需求或分片方式变了就不复用）；on_checkpoint(part) 在端到端 / 每片完成时回调，调用方据此落盘。
+    某一片失败不再取消其余分片：其余照常跑完并落检查点，最后整体报失败，「继续完成」只重跑失败的片。
 
     knowledge_cases：历史用例知识（知识管家在拆解阶段注入，覆盖度查漏）。
     extend：拆解后是否再做经验延伸（None 取配置 point_extension）；分片模式各片拆完各自延伸。
@@ -176,7 +207,16 @@ async def run_analysis(
     chunk_max_chars = chunk_max_chars or get_settings().chunk_max_chars
     requirement = clean_manual_sections(requirement)   # 「人工收录」小节去样例留规则、并入所在页面（模型会整节跳过）
     chunks, titles = requirement_chunks(requirement, chunk_max_chars)
-    e2e_ref, e2e_modules, e2e_summary = await _e2e_step(llm, requirement, model, e2e, section_terminals)
+    ck = checkpoint or {}
+    req_sig = _sig(requirement)
+    saved_e2e = ck.get("e2e") or {}
+    if saved_e2e.get("sig") == req_sig:
+        e2e_ref, e2e_modules, e2e_summary = saved_e2e["ref"], saved_e2e["modules"], saved_e2e["summary"]
+        logger.info("端到端场景沿用检查点，不重跑")
+    else:
+        e2e_ref, e2e_modules, e2e_summary = await _e2e_step(llm, requirement, model, e2e, section_terminals)
+        if on_checkpoint and e2e_summary and not e2e_summary.get("error"):
+            on_checkpoint({"e2e": {"sig": req_sig, "ref": e2e_ref, "modules": e2e_modules, "summary": e2e_summary}})
     e2e_trace = ([{"agent": "端到端场景", **({"error": e2e_summary["error"]} if e2e_summary.get("error") else
                                            {"model": e2e_summary.get("model_name"), "scenarios": len(e2e_summary.get("scenarios") or []),
                                             "points": e2e_summary.get("points", 0)})}] if e2e_summary else [])
@@ -186,11 +226,32 @@ async def run_analysis(
                               blind_spot_refs=a.get("blind_spot_refs") or {},
                               trace=e2e_trace + a["trace"], e2e=e2e_summary)
     outline = await _outline_for(llm, requirement, chunks, model)
-    analyses = await gather_or_cancel(
-        [_analyze_and_extend(llm, chunk, model, extend, knowledge_cases=knowledge_cases, outline=outline,
-                             chunk_no=i, chunk_total=len(chunks), allow_empty=len(chunks) > 1, req_title=title, e2e_ref=e2e_ref or None)
-         for i, (chunk, title) in enumerate(zip(chunks, titles), 1)]
-    )
+    saved_chunks = ck.get("chunks") or {}
+
+    async def _chunk(i: int, chunk: str, title: str | None) -> dict:
+        sig = _sig(chunk)
+        saved = saved_chunks.get(str(i)) or {}
+        if saved.get("sig") == sig and isinstance(saved.get("analysis"), dict):
+            return saved["analysis"]
+        a = await _analyze_and_extend(llm, chunk, model, extend, knowledge_cases=knowledge_cases, outline=outline,
+                                      chunk_no=i, chunk_total=len(chunks), allow_empty=len(chunks) > 1, req_title=title,
+                                      e2e_ref=e2e_ref or None)
+        if on_checkpoint:
+            on_checkpoint({"chunk": {"no": i, "sig": sig, "analysis": a}})
+        return a
+
+    reused = sum(1 for i, c in enumerate(chunks, 1) if (saved_chunks.get(str(i)) or {}).get("sig") == _sig(c))
+    if reused:
+        logger.info("分片拆解沿用检查点：{}/{} 片已完成，只跑其余 {} 片", reused, len(chunks), len(chunks) - reused)
+    jobs = [_chunk(i, chunk, title) for i, (chunk, title) in enumerate(zip(chunks, titles), 1)]
+    if on_checkpoint:
+        # 有检查点接着：一片失败时其余分片照常跑完并落盘，不算浪费（任务被取消时 gather 仍会连带取消各片）
+        analyses = await asyncio.gather(*jobs, return_exceptions=True)
+    else:
+        analyses = await gather_or_cancel(jobs)   # 没人存检查点：失败即取消其余分片，不白耗 token
+    failed = [(i, a) for i, a in enumerate(analyses, 1) if isinstance(a, BaseException)]
+    if failed:
+        _raise_chunk_failure(failed, len(chunks), saved=bool(on_checkpoint))
     if all(not a["test_points"] for a in analyses):
         from app.agents.json_utils import LLMOutputError
 

@@ -1633,12 +1633,24 @@ async def _launch_task(
             )
             store.set_progress(task_id, progress="analyzing")
             section_terms = dict(task_context.get("terminals") or {})   # 整理稿章节 → 端（需求提取时判定；上传路径为空）
+            _rec = store.get(task_id)
+            if _rec is None:   # 同步路径预建记录：分片检查点有处可存，失败留痕也有主
+                _rec = TaskRecord(task_id=task_id, status="running", sources=sources,
+                                  context=task_context, created_by=_operator(request))
+                store.save(_rec)
+            elif not (_rec.context or {}).get("requirement"):
+                # 上传后台路径：排队记录的上下文里需求还是空的，这里补上，拆解失败后才能「继续完成」
+                _rec.context = {**(_rec.context or {}), **task_context}
+                store.save(_rec)
             analysis = await run_analysis(
                 requirement,
                 llm=request.app.state.llm,
                 model=model,
                 knowledge_cases=knowledge["cases"],
                 section_terminals=section_terms or None,
+                # 断点续跑：已跑完的端到端场景 / 分片直接复用，只重跑失败的片
+                checkpoint=((_rec.checkpoint or {}).get("analysis_run") if (resume and _rec is not None) else None) or None,
+                on_checkpoint=lambda part: _save_analysis_checkpoint(store, task_id, part),
             )
             from app.tasks.points import assign_entities
             from app.terminals import fill_point_terminals
@@ -1658,6 +1670,7 @@ async def _launch_task(
             record.status = "awaiting_confirmation"
             record.progress = "quality_check"  # 拆解已可审核，查漏/查重继续后台补充
             record.error = None
+            record.checkpoint = None   # 拆解已成功：分片检查点用完即清
             record.sources = sources
             record.analysis = analysis_data
             record.knowledge = snapshot
@@ -1788,6 +1801,27 @@ def _save_checkpoint(store, task_id: str, analysis: dict | None = None, module: 
     store.save(record)
 
 
+def _save_analysis_checkpoint(store, task_id: str, part: dict) -> None:
+    """拆解确认流程的检查点落盘：端到端场景 / 单个分片的拆解结果，存在 checkpoint["analysis_run"]；
+    某一片失败后「继续完成」只重跑失败的片（原来一片失败整个任务作废，其余分片几十万 token 白跑）。"""
+    record = store.get(task_id)
+    if record is None:
+        return
+    ck = dict(record.checkpoint or {})
+    run = dict(ck.get("analysis_run") or {})
+    if part.get("e2e"):
+        run["e2e"] = part["e2e"]
+    if part.get("chunk"):
+        c = part["chunk"]
+        chunks = dict(run.get("chunks") or {})
+        chunks[str(c["no"])] = {"sig": c["sig"], "analysis": c["analysis"]}
+        run["chunks"] = chunks
+    ck["analysis_run"] = run
+    ck["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    record.checkpoint = ck
+    store.save(record)
+
+
 _QUOTA_HINTS = ("insufficient_quota", "insufficient quota", "billing", "quota", "余额", "欠费", "credit", "hard limit",
                 "exceeded your current", "402", "payment required", "balance")
 
@@ -1848,9 +1882,12 @@ def _resume_info(record: TaskRecord) -> dict:
         resumable = bool((ctx.get("requirement") or "").strip())
         confirmed = (ctx.get("resume_stage") == "confirmed" or bool(ctx.get("confirm_points"))) \
             and bool((record.analysis or {}).get("test_points"))
-        return {"resumable": resumable, "mode": "resume" if (done or ck.get("analysis") or confirmed) else "retry",
+        run = ck.get("analysis_run") or {}   # 拆解确认流程：已跑完的分片 / 端到端场景
+        kept_chunks = len(run.get("chunks") or {})
+        return {"resumable": resumable,
+                "mode": "resume" if (done or ck.get("analysis") or confirmed or kept_chunks or run.get("e2e")) else "retry",
                 "kept_modules": done, "analysis_kept": bool(ck.get("analysis") or confirmed),
-                "failed_modules": []}
+                "kept_chunks": kept_chunks, "failed_modules": []}
     if record.status == "completed" and failed:
         return {"resumable": True, "mode": "fill", "kept_modules": [], "analysis_kept": True, "failed_modules": failed}
     return {"resumable": False, "mode": None, "kept_modules": [], "analysis_kept": False, "failed_modules": []}
@@ -1868,7 +1905,9 @@ def _queued_record(store, task_id: str, sources: list[str], context: dict, creat
 def _mark_failed(store, task_id: str, error: Exception, sources: list[str], context: dict, creator: str) -> None:
     record = store.get(task_id) or TaskRecord(task_id=task_id, sources=sources, created_by=creator)
     record.status, record.error, record.progress = "failed", str(error)[:1000], None
-    record.context = record.context or context
+    if not ((record.context or {}).get("requirement") or "").strip():
+        # 上传后台路径的排队记录上下文里需求是空的（解析前就入库）：失败时补全，否则「继续完成」409
+        record.context = {**(record.context or {}), **context}
     store.save(record)
 
 
@@ -8502,7 +8541,7 @@ async def retry_task(request: Request, task_id: str) -> dict:
         bool(ctx.get("confirm_points")), True, extra_context=extra, resume=True,
     )
     logger.info("任务 {} 第 {} 次继续（模式 {}，已完成模块 {}）", task_id, ctx["retry_count"], info["mode"], info["kept_modules"])
-    return {**resp, "mode": info["mode"], "kept_modules": info["kept_modules"]}
+    return {**resp, "mode": info["mode"], "kept_modules": info["kept_modules"], "kept_chunks": info.get("kept_chunks", 0)}
 
 
 # ---- 我的工作台 / 全局搜索 / 覆盖追溯视图（18 章 / 21 章）----
