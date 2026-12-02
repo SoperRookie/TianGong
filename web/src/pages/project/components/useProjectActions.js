@@ -9,23 +9,23 @@ import { PROJECT_ROLES } from '@/utils/permissions'
 /** 后端 app/reports.py:UNASSIGNED —— 未指定项目的任务聚合行 */
 export const UNASSIGNED = '（未指定）'
 export const LINE_ROLES = { line_admin: '产品线管理员', member: '成员', viewer: '只读' }
-export const roleLabel = r => PROJECT_ROLES[r] || r || ''
+/** 角色是全局的（用户管理里选）：项目行上的 my_role 就是当前用户的角色 */
+export const roleLabel = r => (r ? (useAuthStore().roleName || PROJECT_ROLES[r] || r) : '')
 export const lineRoleLabel = r => LINE_ROLES[r] || r || ''
 export const STATUS_FLOW = { active: '进行中', paused: '暂停', archived: '已归档' }
 
 export function useProjectActions() {
   const auth = useAuthStore(), scope = useScopeStore(), ui = useUiStore()
 
-  /** 删除类动作（版本 / 模块 / 依赖边等）：开放 / 按产品线模式下仅系统管理员；按项目成员模式按项目角色。 */
-  const canDelete = computed(() => auth.isAdmin || auth.accessMode === 'member')
+  /** 删除类动作（版本 / 模块 / 依赖边等）：角色须勾选「删除项目内数据」 */
+  const canDelete = computed(() => auth.has('data.delete'))
   /** 我在某产品线的角色（/auth/me 的 business_lines：[{business_line, role}]） */
   const lineRole = line => (auth.user?.business_lines || []).find(x => x.business_line === line)?.role || null
-  /** 产品线维护：系统管理员 / 开放模式任何人 / 按产品线模式该产品线管理员 */
-  const canManageLine = line => auth.isAdmin || auth.accessMode === 'open' || (auth.accessMode === 'line' && !!line && lineRole(line) === 'line_admin')
-  /** 新建项目：系统管理员 / 开放模式 / 按产品线模式下至少是一个产品线的管理员 */
-  const canCreateProject = computed(() => auth.isAdmin || auth.accessMode === 'open'
-    || (auth.accessMode === 'line' && (auth.user?.business_lines || []).some(x => x.role === 'line_admin')))
-  const isProjectAdmin = name => auth.roleIn(name) === 'project_admin'
+  /** 产品线维护：角色须勾选「产品线维护」（看不到的产品线不会出现在列表里，后端另行校验） */
+  const canManageLine = () => auth.has('line.manage')
+  /** 新建项目：角色须勾选「新建项目」 */
+  const canCreateProject = computed(() => auth.has('project.create'))
+  const isProjectAdmin = name => auth.can(name, 'project.edit')
 
   async function refreshAll() { await Promise.all([scope.load(true), auth.fetchMe()]) }
 

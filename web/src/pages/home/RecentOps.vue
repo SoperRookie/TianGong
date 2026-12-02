@@ -35,7 +35,7 @@ function go(a) { const to = linkOf(a); if (to) router.push(to) }
 </script>
 <template>
   <PageHeading title="最近操作" :sub="`${auth.displayName} 的写操作记录（来自操作日志）；点击行跳到对象。`">
-    <template #actions><button type="button" class="btn" @click="reload()"><TgIcon name="refresh" :size="14" /> 刷新</button><router-link v-if="auth.isAdmin" class="btn" :to="{ name: 'audit' }">全部操作日志 ›</router-link></template>
+    <template #actions><button type="button" class="btn" @click="reload()"><TgIcon name="refresh" :size="14" /> 刷新</button><router-link v-if="auth.has('sys.audit')" class="btn" :to="{ name: 'audit' }">全部操作日志 ›</router-link></template>
   </PageHeading>
   <div v-if="error" class="err-box mb">{{ error.message }}</div>
   <TgPanel v-if="(wb?.recent_ops || []).length" class="mb" title="最近 10 条成功操作" hint="工作台聚合接口的 recent_ops">

@@ -237,14 +237,10 @@ class ProjectStore:
         project = self._projects.get(name)
         if project is None:
             raise ProjectError(f"项目不存在: {name}")
-        if role not in PROJECT_ROLES:
-            raise ProjectError(f"未知项目角色: {role}（可用 {'/'.join(PROJECT_ROLES)}）")
+        role = role if role in PROJECT_ROLES else "member"   # 成员不再分角色（鉴权看用户的全局角色），旧值原样保留
         username = (username or "").strip()
         if not username:
             raise ProjectError("成员用户名不能为空")
-        if (project["members"].get(username) == "project_admin" and role != "project_admin"
-                and self._admin_count(project) <= 1):
-            raise ProjectError("项目至少保留一名项目管理员")
         project["members"][username] = role
         project["updated_at"], project["updated_by"] = _now(), operator
         self._persist(name)
@@ -256,8 +252,6 @@ class ProjectStore:
             raise ProjectError(f"项目不存在: {name}")
         if username not in project["members"]:
             raise ProjectError(f"{username} 不是项目成员")
-        if project["members"][username] == "project_admin" and self._admin_count(project) <= 1:
-            raise ProjectError("项目至少保留一名项目管理员")
         project["members"].pop(username)
         project["updated_at"], project["updated_by"] = _now(), operator
         self._persist(name)
@@ -270,9 +264,6 @@ class ProjectStore:
 
     def remove_user_everywhere(self, username: str) -> None:
         """用户被删除时清理其成员关系（保留负责人字段文本作历史）。"""
-        blocked = self.sole_admin_projects(username)
-        if blocked:
-            raise ProjectError(f"{username} 是项目 {', '.join(blocked)} 的唯一项目管理员，请先指定其他项目管理员")
         for p in self._projects.values():
             if username in p["members"]:
                 p["members"].pop(username)
@@ -354,8 +345,7 @@ class BusinessLineStore:
     LINE_ROLES = {"line_admin": "产品线管理员", "member": "成员", "viewer": "只读"}
 
     def set_member(self, name: str, username: str, role: str) -> dict:
-        if role not in self.LINE_ROLES:
-            raise ProjectError(f"未知产品线角色: {role}（可用 {'/'.join(self.LINE_ROLES)}）")
+        role = role if role in self.LINE_ROLES else "member"   # 成员不再分角色，旧值原样保留
         line = self._lines.get(name)
         if line is None:
             raise ProjectError(f"产品线不存在: {name}")

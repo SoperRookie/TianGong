@@ -43,7 +43,7 @@ useKeys({
     <div class="workspace">
       <div class="page-utility">
         <div><TgIcon name="layers" :size="13" /> 当前位置 / <strong>{{ crumb.join(' / ') }}</strong><span v-if="scope.project" class="muted"> · {{ scope.project }}<template v-if="scope.module"> / {{ scope.module }}</template></span></div>
-        <div class="util-r"><TgIcon name="info" :size="13" /> <span v-if="auth.version">v{{ auth.version }} · </span>{{ auth.displayName }}<span v-if="auth.isAdmin" class="badge gray" style="margin-left:6px">管理员</span></div>
+        <div class="util-r"><TgIcon name="info" :size="13" /> <span v-if="auth.version">v{{ auth.version }} · </span>{{ auth.displayName }}<span v-if="auth.roleName" class="badge gray" style="margin-left:6px">{{ auth.roleName }}</span></div>
       </div>
       <div class="content">
         <router-view v-slot="{ Component }">

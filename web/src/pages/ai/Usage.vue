@@ -59,7 +59,7 @@ const sampled = computed(() => daily.value.reduce((s, d) => s + d.calls, 0))
 </script>
 <template>
   <PageHeading title="用量统计与预算" sub="按模型 / 用途汇总调用次数、token、估算费用（单价来自 config/models.yaml，美元 / 百万 token；口径为估算，非官方账单）；管理员看当月预算余额。">
-    <template #actions><router-link v-if="auth.isAdmin" class="btn" :to="{ name: 'models' }">模型配置</router-link><router-link class="btn" :to="{ name: 'calls' }">调用日志</router-link><button type="button" class="btn" @click="reload()"><TgIcon name="refresh" :size="14" /> 刷新</button></template>
+    <template #actions><router-link v-if="auth.has('sys.models')" class="btn" :to="{ name: 'models' }">模型配置</router-link><router-link class="btn" :to="{ name: 'calls' }">调用日志</router-link><button type="button" class="btn" @click="reload()"><TgIcon name="refresh" :size="14" /> 刷新</button></template>
   </PageHeading>
   <div v-if="error" class="err-box">{{ error.message }}</div>
   <div class="row mb"><TgSeg v-model="days" :items="[['7', '近 7 天'], ['30', '近 30 天'], ['90', '近 90 天'], ['0', '全部']]" /><span class="tiny muted">{{ scope.project ? `范围：${scope.label}` : '范围：全部可见项目' }}</span><span v-if="data?.unpriced_models?.length" class="tiny" style="color:#d68a28">以下模型未配置单价，费用未计入：{{ data.unpriced_models.join('、') }}</span></div>

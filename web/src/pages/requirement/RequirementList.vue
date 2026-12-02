@@ -105,7 +105,7 @@ async function restoreMany(list) {
 }
 async function setStatus(r, st) { try { await api.put(`/api/v1/requirements/${r.req_id}`, { status: st }); ui.toast({ done: '已标记完成', archived: '已归档', designing: '已恢复为设计中' }[st]); reload(true) } catch (e) { ui.error(e) } }
 const rowMenu = r => {
-  const edit = auth.can(r.project, 'requirement.edit'), canDel = auth.isAdmin || (auth.accessMode === 'members' && edit)
+  const edit = auth.can(r.project, 'requirement.edit'), canDel = auth.has('data.delete') && edit
   if (r.deleted_at) return [{ label: '查看', action: () => open(r) }, ...(edit && !r.merged_into ? [{ label: '恢复', action: () => restoreMany([r]) }] : [])]
   return [
     { label: '查看详情', action: () => open(r) },

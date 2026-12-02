@@ -24,7 +24,7 @@ const page = ref(+route.query.page || 1), size = ref(20)
 const selected = ref(new Set())
 const openNew = ref(false), openManual = ref(false)
 const projDlg = ref({ open: false, task: null, project: '', busy: false })
-const canDelete = computed(() => auth.isAdmin)
+const canDelete = computed(() => auth.has('data.delete'))
 
 // ---- 任务列表 ----
 async function fetchTasks() {

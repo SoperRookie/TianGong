@@ -94,6 +94,7 @@ async def test_项目级隔离_跨项目节点拒绝_非成员不可见(client, 
         await client.post("/api/v1/projects", headers=admin, json={"name": p})
     await client.put("/api/v1/projects/A/members", headers=admin, json={"username": "t1", "role": "test_lead"})
     await client.put("/api/v1/projects/A/members", headers=admin, json={"username": "v1", "role": "viewer"})
+    app.state.auth.set_role("v1", "viewer")   # 能做什么看全局角色
     a1 = await _req(client, "A", "A 登录", headers=admin)
     a2 = await _req(client, "A", "A 下注", headers=admin)
     b1 = await _req(client, "B", "B 登录", headers=admin)

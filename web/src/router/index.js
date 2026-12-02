@@ -49,6 +49,7 @@ const routes = [
   { path: '/settings/users', name: 'users', component: page('setting', 'Users') },
   { path: '/settings/models', name: 'models', component: page('setting', 'Models') },
   { path: '/settings/templates', name: 'templates', component: page('setting', 'Templates') },
+  { path: '/settings/roles', name: 'roles', component: page('setting', 'Roles') },
   { path: '/settings/access', name: 'access', component: page('setting', 'Access') },
   { path: '/settings/audit', name: 'audit', component: page('setting', 'Audit') },
   { path: '/settings/system', name: 'system', component: page('setting', 'System') },

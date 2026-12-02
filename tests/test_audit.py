@@ -70,8 +70,8 @@ async def test_安全日志_登录失败_权限变更_可见范围(client, auth_
     rows = {(x["action"], x["target"]): x for x in sec["items"]}
     assert rows[("登录失败", "admin")]["status"] == 401 and rows[("登录失败", "admin")]["ip"]
     assert rows[("登录成功", "admin")]["ua"] == "pytest-agent"
-    assert "角色→admin" in rows[("修改用户", "u1")]["detail"] or any("角色→admin" in x["detail"] for x in sec["items"])
-    assert rows[("设置成员角色", "P")]["detail"] == "u1 → 测试人员" and rows[("设置成员角色", "P")]["security"] == 1
+    assert "角色→系统管理员" in rows[("修改用户", "u1")]["detail"] or any("角色→系统管理员" in x["detail"] for x in sec["items"])
+    assert rows[("添加项目成员", "P")]["detail"] == "添加 u1" and rows[("添加项目成员", "P")]["security"] == 1
     assert all(x["security"] == 1 for x in sec["items"])
     # 普通成员：看不到安全日志；只看所属项目业务日志与自己的操作
     u1 = await _login(client, "u1", "pass123")

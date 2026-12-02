@@ -56,7 +56,7 @@ async function submit() {
     <TgField label="类型"><TgSeg v-model="kind" :items="KINDS" /><small class="muted">{{ kind === 'doc' ? '文件或粘贴文本 → 解析 → 600 字切片 → 向量化入库' : kind === 'cases' ? 'xlsx / csv / xmind / 禅道 xls 用例表 → 每条用例一个切片进测试用例库' : '禅道 / Jira / TAPD 缺陷导出表 → 每条缺陷一个切片进历史缺陷库，拆解与查漏阶段注入' }}</small></TgField>
     <div class="form-grid">
       <TgField label="层级" required>
-        <select v-model="form.level" class="select"><option value="project">项目知识库</option><option value="module">模块知识库</option><option v-if="auth.isAdmin" value="public">公共知识库（跨项目，仅管理员）</option></select>
+        <select v-model="form.level" class="select"><option value="project">项目知识库</option><option value="module">模块知识库</option><option v-if="auth.has('sys.knowledge')" value="public">公共知识库（跨项目，仅管理员）</option></select>
       </TgField>
       <TgField v-if="form.level !== 'public'" label="项目" required><select v-model="form.project" class="select"><option v-for="p in projects" :key="p.project" :value="p.project">{{ p.project }}</option></select></TgField>
       <TgField v-if="form.level === 'module'" label="模块" required hint="模块路径，如 登录/密码找回">

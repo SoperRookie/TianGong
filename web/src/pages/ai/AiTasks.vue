@@ -4,13 +4,14 @@ import { ref, computed, watch, reactive } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '@/api/client'
 import { useLoad } from '@/utils/useLoad'
+import { usePager } from '@/utils/usePager'
 import { useScopeStore } from '@/stores/scope'
 import { useAuthStore } from '@/stores/auth'
 import { useUiStore } from '@/stores/ui'
 import { useBadgeStore } from '@/stores/badge'
 import { fmtTime, fmtAgo, num, shortId, fmtDuration } from '@/utils/format'
 import { TASK_STATUSES } from '@/utils/status'
-import { PageHeading, TgPanel, TgBadge, TgSeg, TgStat, TgEmpty, TgIcon, TgKv } from '@/components/ui'
+import { PageHeading, TgPanel, TgBadge, TgSeg, TgStat, TgEmpty, TgIcon, TgKv, TgPager } from '@/components/ui'
 import TaskPipeline from './components/TaskPipeline.vue'
 import { promptName, errorKindLabel, errorKindHint, resumeLabel, resumeHint, retryToast, PROGRESS_TEXT } from './components/usePrices'
 
@@ -19,13 +20,17 @@ const status = ref(route.query.status || '')
 const kind = ref(route.query.kind || '')
 const mine = ref(route.query.mine === '1')
 const expanded = ref(route.query.task || '')
-watch([status, kind, mine, expanded], () => router.replace({ query: { ...route.query, status: status.value || undefined, kind: kind.value || undefined, mine: mine.value ? '1' : undefined, task: expanded.value || undefined } }))
 
 const { data, loading, error, reload } = useLoad(
-  () => api.get('/api/v1/ai/tasks', { project: scope.project || undefined, status: status.value || undefined, mine: mine.value || undefined, limit: 300 }),
+  () => api.get('/api/v1/ai/tasks', { project: scope.project || undefined, status: status.value || undefined, mine: mine.value || undefined, limit: 2000 }),
   { deps: [() => scope.project, status, mine] },
 )
 const tasks = computed(() => (data.value?.tasks || []).filter(t => !kind.value || t.kind === kind.value))
+/* 分页（前端切片）：筛选变化回第 1 页；页码进 URL；带 task= 打开时翻到该任务所在页 */
+const { page, size, total: pageTotal, rows: pageTasks, locate } = usePager(tasks, { page: Math.max(1, +route.query.page || 1), resetOn: [status, kind, mine, () => scope.project] })
+watch([status, kind, mine, expanded, page], () => router.replace({ query: { ...route.query, status: status.value || undefined, kind: kind.value || undefined, mine: mine.value ? '1' : undefined, task: expanded.value || undefined, page: page.value > 1 ? String(page.value) : undefined } }))
+const located = ref(false)
+watch(data, () => { if (!located.value && expanded.value && tasks.value.length) { located.value = true; locate(t => t.task_id === expanded.value) } })
 const kinds = computed(() => [...new Set((data.value?.tasks || []).map(t => t.kind))])
 const counts = computed(() => data.value?.counts || {})
 const segItems = computed(() => TASK_STATUSES.map(([k, l]) => ({ key: k, label: l, count: k ? (counts.value[k] || 0) : undefined })))
@@ -104,7 +109,7 @@ const progressPct = t => t.status === 'completed' ? 100 : t.status === 'awaiting
       <table class="table">
         <thead><tr><th>需求 / 任务</th><th style="width:90px">类型</th><th style="width:110px">阶段</th><th style="width:200px">进度</th><th>结果 / 部分成功</th><th style="width:110px">模型</th><th>Prompt 版本</th><th style="width:150px">发起</th><th style="width:150px">操作</th></tr></thead>
         <tbody>
-          <template v-for="t in tasks" :key="t.task_id">
+          <template v-for="t in pageTasks" :key="t.task_id">
             <tr class="row-click" :class="{ sel: expanded === t.task_id }" @click="toggle(t)">
               <td>
                 <div style="font-weight:650">{{ title(t) }}</div>
@@ -174,6 +179,7 @@ const progressPct = t => t.status === 'completed' ? 100 : t.status === 'awaiting
         </tbody>
       </table>
     </div>
+    <TgPager v-model:page="page" v-model:size="size" :total="pageTotal" unit="个" />
   </TgPanel>
 </template>
 <style scoped>

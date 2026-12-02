@@ -1,6 +1,5 @@
 import { defineStore } from 'pinia'
 import { api } from '@/api/client'
-import { roleAllows } from '@/utils/permissions'
 
 export const useAuthStore = defineStore('auth', {
   state: () => ({
@@ -19,17 +18,22 @@ export const useAuthStore = defineStore('auth', {
     me: s => s.user?.username || '',
     displayName: s => s.user?.name || s.user?.username || '',
     accessMode: s => s.user?.access_mode || s.settings?.access_mode || 'members',
-    /** 项目内角色：管理员视同项目管理员 */
-    roleIn: s => (project) => {
-      if (s.user?.role === 'admin') return 'project_admin'
-      return (s.user?.projects || []).find(p => p.project === project)?.role || null
-    },
+    /** 角色：全局一个（用户管理里选），决定能做什么；产品线 / 项目成员只决定能看什么 */
+    roleName: s => s.user?.role_name || (s.user?.role === 'admin' ? '系统管理员' : ''),
+    roleLevel: s => s.user?.role_level || 'normal',
+    perms: s => new Set(s.user?.permissions || []),
+    roleIn: s => () => s.user?.role || null,
   },
   actions: {
-    /** 项目级权限显隐：auth.can(project, 'case.review') */
+    /** 功能权限显隐（后端仍校验）：auth.has('sys.users') */
+    has(action) {
+      return this.isAdmin || this.perms.has(action)
+    },
+    /** 项目内功能显隐：角色有此权限且项目可见。auth.can(project, 'case.review') */
     can(project, action) {
       if (this.isAdmin) return true
-      return roleAllows(this.roleIn(project), action)
+      if (!this.perms.has(action)) return false
+      return !project || this.user?.sees_all || (this.user?.projects || []).some(p => p.project === project)
     },
     async login({ username, password, otp }) {
       const r = await api.post('/api/v1/auth/login', { username, password, otp: otp || null })

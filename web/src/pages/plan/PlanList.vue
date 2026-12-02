@@ -64,7 +64,7 @@ function menu(p) {
     if (p.status !== 'archived') items.push({ label: '归档', action: () => setStatus(p, 'archived', '归档') })
     else items.push({ label: '取消归档（置为进行中）', action: () => setStatus(p, 'in_progress', '恢复为进行中') })
   }
-  if (auth.isAdmin) items.push({ divider: true }, { label: '删除', danger: true, disabled: (p.summary?.runs || 0) > 0, hint: (p.summary?.runs || 0) > 0 ? '有执行轮次' : '', action: () => remove(p) })
+  if (auth.has('data.delete')) items.push({ divider: true }, { label: '删除', danger: true, disabled: (p.summary?.runs || 0) > 0, hint: (p.summary?.runs || 0) > 0 ? '有执行轮次' : '', action: () => remove(p) })
   return items
 }
 </script>

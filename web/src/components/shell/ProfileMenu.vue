@@ -29,7 +29,7 @@ async function totpDisable() { try { await api.post('/api/v1/auth/totp/disable',
 async function logout() { ui.profile = false; await auth.logout(); router.push({ name: 'login' }) }
 </script>
 <template>
-  <TgDrawer :model-value="ui.profile" title="个人资料" :sub="`${auth.user?.username || ''} · ${auth.isAdmin ? '系统管理员' : '成员'}`" @update:model-value="ui.profile = $event">
+  <TgDrawer :model-value="ui.profile" title="个人资料" :sub="`${auth.user?.username || ''} · ${auth.roleName}`" @update:model-value="ui.profile = $event">
     <template v-if="auth.user">
       <div class="row" style="margin-bottom:12px"><span class="avatar big"><img v-if="form.avatar" :src="form.avatar" alt="" /><template v-else>{{ (form.name || auth.user.username).slice(0, 1).toUpperCase() }}</template></span><label class="btn small">更换头像<input type="file" accept="image/*" hidden @change="onAvatar" /></label><button v-if="form.avatar" type="button" class="btn small ghost" @click="form.avatar = ''">移除</button></div>
       <TgField label="姓名"><input v-model="form.name" class="field" /></TgField>

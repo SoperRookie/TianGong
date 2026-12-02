@@ -1,6 +1,6 @@
 # 架构图说明
 
-基于《AI 测试用例生成 Agent 需求文档》PRD V2.1（多 Agent 架构版）设计，PlantUML 源文件与预渲染 SVG 一一对应。
+基于《AI 测试用例生成 Agent 需求文档》PRD V2.1（多 Agent 架构版）设计，PlantUML 源文件与预渲染 PNG 一一对应。
 
 | 文件 | 图类型 | 内容 |
 |---|---|---|
@@ -14,4 +14,4 @@
 - **在线**：源文件内容粘贴到 <https://www.plantuml.com/plantuml>（4 个文件均已通过该服务器语法校验）
 - **VS Code**：安装 PlantUML 插件（jebbs.plantuml），`Alt+D` 预览
 - **本地 CLI**：`brew install plantuml`，然后 `plantuml -tsvg *.puml`
-- 同目录下的 `.svg` 为已渲染版本，可直接用浏览器打开
+- 同目录下的 `.png` 为已渲染版本，可直接打开

@@ -117,6 +117,23 @@ async def lifespan(app: FastAPI):
         lockout_minutes=settings.login_lockout_minutes,
     )
     app.state.auth.ensure_admin(settings.admin_username, settings.admin_password)
+    from app.roles import RoleStore, legacy_role_for
+
+    app.state.roles = RoleStore()
+    app.state.auth.role_exists = app.state.roles.exists
+    if app.state.roles.fresh:
+        # 一次性迁移：旧的「项目成员 / 产品线成员里选角色」折算成每人一个全局角色
+        open_mode = (app.state.auth.access_mode() or ("open" if settings.open_projects else "member")) == "open"
+        moved = 0
+        for u in app.state.auth.list_users():
+            if u["role"] == "admin":
+                continue
+            role = legacy_role_for([p["role"] for p in app.state.projects.projects_of(u["username"])],
+                                   [l["role"] for l in app.state.business_lines.lines_of(u["username"])], open_mode)
+            if role != u["role"]:
+                app.state.auth.set_role(u["username"], role)
+                moved += 1
+        logger.info("角色表初始化：写入预置角色，{} 个用户按原项目 / 产品线角色折算了全局角色", moved)
     _acquire_instance_lock(settings)
     _purge_logs(settings)
     purge_job = asyncio.get_running_loop().create_task(_purge_logs_daily(settings))  # 之后每天清理一次，长期运行也不积压
@@ -303,7 +320,7 @@ async def auth_middleware(request: Request, call_next):
         record(
             user=(user or {}).get("username") if user else ("anonymous" if not get_settings().auth_enabled else None),
             ip=_client_ip(request), ua=request.headers.get("User-Agent", ""),
-            kind=kind, action=action, target=target,
+            kind=kind, action=action, target=getattr(request.state, "audit_target", "") or target,
             project=getattr(request.state, "audit_project", None),
             method=request.method, path=path, status=response.status_code,
             detail=getattr(request.state, "audit_detail", ""),

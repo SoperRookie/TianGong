@@ -4,21 +4,27 @@ import { ref, computed, watch, reactive } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '@/api/client'
 import { useLoad } from '@/utils/useLoad'
+import { usePager } from '@/utils/usePager'
 import { useScopeStore } from '@/stores/scope'
 import { useAuthStore } from '@/stores/auth'
 import { useUiStore } from '@/stores/ui'
 import { fmtTime, num } from '@/utils/format'
-import { PageHeading, TgPanel, TgTable, TgBadge, TgSeg, TgTabs, TgDialog, TgField, TgEmpty, TgIcon, TgDropdown } from '@/components/ui'
+import { PageHeading, TgPanel, TgTable, TgBadge, TgSeg, TgTabs, TgDialog, TgField, TgEmpty, TgIcon, TgDropdown, TgPager } from '@/components/ui'
 
 const route = useRoute(), router = useRouter(), scope = useScopeStore(), auth = useAuthStore(), ui = useUiStore()
 const tab = ref(route.query.tab || 'rules')
 const rStatus = ref(route.query.status || ''), mScope = ref(route.query.scope || '')
-watch([tab, rStatus, mScope], () => router.replace({ query: { tab: tab.value !== 'rules' ? tab.value : undefined, status: rStatus.value || undefined, scope: mScope.value || undefined } }))
+/* 分页（前端切片）：规则 / 记忆各自一个页码，URL 只记当前页签的；切页签回第 1 页 */
+const page0 = Math.max(1, +route.query.page || 1)
+const rPage = ref(tab.value === 'rules' ? page0 : 1), mPage = ref(tab.value === 'memories' ? page0 : 1)
+const urlPage = computed(() => tab.value === 'rules' ? rPage.value : tab.value === 'memories' ? mPage.value : 1)
+watch([tab, rStatus, mScope, urlPage], () => router.replace({ query: { tab: tab.value !== 'rules' ? tab.value : undefined, status: rStatus.value || undefined, scope: mScope.value || undefined, page: urlPage.value > 1 ? String(urlPage.value) : undefined } }))
 
 /* 规则（仅管理员可读） */
-const { data: rd, loading: rLoading, error: rError, reload: rReload } = useLoad(() => auth.isAdmin ? api.get('/api/v1/learning/rules', { project: scope.project || undefined }) : Promise.resolve({ rules: [] }), { deps: [() => scope.project] })
+const { data: rd, loading: rLoading, error: rError, reload: rReload } = useLoad(() => auth.has('sys.learning') ? api.get('/api/v1/learning/rules', { project: scope.project || undefined }) : Promise.resolve({ rules: [] }), { deps: [() => scope.project] })
 const rules = computed(() => (rd.value?.rules || []).filter(r => !rStatus.value || r.status === rStatus.value))
 const rCount = k => (rd.value?.rules || []).filter(r => r.status === k).length
+const { size: rSize, total: rTotal, rows: pageRules } = usePager(rules, { page: rPage, resetOn: [tab, rStatus, () => scope.project] })
 const SCOPE = { system: '系统', team: '团队', project: '项目', module: '模块' }
 const confirmScope = reactive({})
 const rCols = [{ key: 'content', title: '规则' }, { key: 'scope', title: '范围', w: '120px' }, { key: 'occ', title: '出现 / 置信', w: '100px' }, { key: 'status', title: '状态', w: '80px' }, { key: 'updated_at', title: '更新', w: '110px' }, { key: 'ops', title: '操作', w: '240px' }]
@@ -50,6 +56,7 @@ async function analyze() {
 /* 记忆 */
 const { data: md, loading: mLoading, error: mError, reload: mReload } = useLoad(() => api.get('/api/v1/memories', { scope: mScope.value || undefined, project: scope.project || undefined }), { deps: [() => scope.project, mScope] })
 const mems = computed(() => md.value?.memories || [])
+const { size: mSize, total: mTotal, rows: pageMems } = usePager(mems, { page: mPage, resetOn: [tab, mScope, () => scope.project] })
 const defaults = computed(() => md.value?.defaults || {})
 const mCols = [{ key: 'content', title: '记忆' }, { key: 'scope', title: '维度', w: '140px' }, { key: 'kind', title: '类型', w: '110px' }, { key: 'source', title: '来源', w: '110px' }, { key: 'inject', title: '注入', w: '120px' }, { key: 'hits', title: '命中', w: '60px', align: 'right' }, { key: 'updated_at', title: '更新', w: '110px' }, { key: 'ops', title: '操作', w: '110px' }]
 const memDlg = ref(false), memForm = reactive({ id: '', content: '', scope: 'user', project: '' })
@@ -77,7 +84,7 @@ async function clearMems() {
 <template>
   <PageHeading title="学习规则与记忆" sub="人工修改留痕 → 按项目分组提炼规则候选 → 确认适用范围后生效，按 800 字预算注入生成节点；记忆记录用户偏好 / 项目记忆与使用习惯，按 600 字预算注入。">
     <template #actions>
-      <template v-if="auth.isAdmin">
+      <template v-if="auth.has('sys.learning')">
         <button v-if="tab === 'memories'" type="button" class="btn primary" @click="newMem"><TgIcon name="plus" :size="14" /> 新增记忆</button>
         <button v-else type="button" class="btn primary" :disabled="analyzing" @click="analyzeDlg = true"><TgIcon name="spark" :size="14" /> {{ analyzing ? '分析中…' : '分析修改习惯' }}</button>
         <TgDropdown :items="[{ label: '新增记忆', action: newMem }, { label: '分析修改习惯', action: () => analyzeDlg = true }, { divider: true }, { label: '一键清空记忆', action: clearMems, danger: true }]" />
@@ -87,15 +94,15 @@ async function clearMems() {
   <div v-if="rError" class="err-box">{{ rError.message }}</div>
   <div v-if="mError" class="err-box">{{ mError.message }}</div>
   <TgPanel :pad="false">
-    <div class="panel-pad" style="padding-bottom:0"><TgTabs v-model="tab" :items="[{ key: 'rules', label: '学习规则', count: auth.isAdmin ? (rd?.rules || []).length : undefined }, { key: 'memories', label: '记忆', count: mems.length }, { key: 'usage', label: '使用习惯' }]" /></div>
+    <div class="panel-pad" style="padding-bottom:0"><TgTabs v-model="tab" :items="[{ key: 'rules', label: '学习规则', count: auth.has('sys.learning') ? (rd?.rules || []).length : undefined }, { key: 'memories', label: '记忆', count: mems.length }, { key: 'usage', label: '使用习惯' }]" /></div>
     <template v-if="tab === 'rules'">
-      <div v-if="!auth.isAdmin" class="panel-pad"><TgEmpty title="学习规则仅管理员可见" hint="规则注入生成走服务端内部逻辑，不受影响。" /></div>
+      <div v-if="!auth.has('sys.learning')" class="panel-pad"><TgEmpty title="学习规则仅管理员可见" hint="规则注入生成走服务端内部逻辑，不受影响。" /></div>
       <template v-else>
         <div class="panel-pad filters" style="padding-bottom:10px">
           <TgSeg v-model="rStatus" :items="[{ key: '', label: '全部' }, { key: 'candidate', label: '候选', count: rCount('candidate') }, { key: 'active', label: '生效', count: rCount('active') }, { key: 'ignored', label: '已忽略', count: rCount('ignored') }]" />
           <span class="tiny muted">{{ scope.project ? `项目：${scope.project}（含全局规则）` : '全部项目' }}</span>
         </div>
-        <TgTable :cols="rCols" :rows="rules" row-key="rule_id" :loading="rLoading" empty="还没有规则" empty-hint="在测试点 / 用例审核中留下修改后，点「分析修改习惯」提炼候选。">
+        <TgTable :cols="rCols" :rows="pageRules" row-key="rule_id" :loading="rLoading" empty="还没有规则" empty-hint="在测试点 / 用例审核中留下修改后，点「分析修改习惯」提炼候选。">
           <template #cell-content="{ row }"><div class="small">{{ row.content }}</div><div v-if="row.evidence" class="sub">依据：{{ row.evidence.slice(0, 160) }}</div></template>
           <template #cell-scope="{ row }"><span class="tag">{{ SCOPE[row.scope] || row.scope }}</span><div v-if="row.project" class="sub">{{ row.project }}{{ row.module ? ' / ' + row.module : '' }}</div></template>
           <template #cell-occ="{ row }">{{ row.occurrences }} 次 · {{ row.confidence }}</template>
@@ -109,7 +116,8 @@ async function clearMems() {
             <span v-else class="row"><a class="link" @click="editRule(row)">修改</a><a v-if="row.status === 'ignored'" class="link" @click="confirmRule(row)">恢复生效</a><a class="link" style="color:#db5361" @click="deleteRule(row)">删除</a></span>
           </template>
         </TgTable>
-        <div class="table-footer"><span>候选 / 生效 / 忽略；项目改名时 project 字段同步，项目连同内容删除时清掉项目级 / 模块级规则；报表汇总带候选 / 生效计数</span></div>
+        <TgPager v-model:page="rPage" v-model:size="rSize" :total="rTotal" />
+        <div class="table-footer" style="border-top:0;padding-top:0"><span>候选 / 生效 / 忽略；项目改名时 project 字段同步，项目连同内容删除时清掉项目级 / 模块级规则；报表汇总带候选 / 生效计数</span></div>
       </template>
     </template>
     <template v-else-if="tab === 'memories'">
@@ -118,7 +126,7 @@ async function clearMems() {
         <span class="tiny muted">{{ scope.project ? `项目：${scope.project}` : '全部项目' }}</span>
         <span v-if="defaults.template_id || defaults.model" class="tiny muted">· 使用习惯默认值：{{ defaults.template_id ? `模板 ${defaults.template_id}` : '' }} {{ defaults.model ? `模型 ${defaults.model}` : '' }}</span>
       </div>
-      <TgTable :cols="mCols" :rows="mems" row-key="memory_id" :loading="mLoading" empty="还没有记忆" empty-hint="管理员可手工新增；成员的使用习惯由系统自动沉淀。">
+      <TgTable :cols="mCols" :rows="pageMems" row-key="memory_id" :loading="mLoading" empty="还没有记忆" empty-hint="管理员可手工新增；成员的使用习惯由系统自动沉淀。">
         <template #cell-content="{ row }"><div class="small">{{ row.content }}</div></template>
         <template #cell-scope="{ row }"><span class="tag">{{ row.scope === 'user' ? '用户偏好' : '项目记忆' }}</span><span v-if="row.project" class="tiny" style="margin-left:4px">{{ row.project }}</span></template>
         <template #cell-kind="{ row }"><span class="mono tiny">{{ row.kind || '—' }}</span></template>
@@ -126,9 +134,10 @@ async function clearMems() {
         <template #cell-inject="{ row }"><span v-if="row.inject" class="ok">注入生成 Prompt</span><span v-else class="muted">仅作界面默认值</span></template>
         <template #cell-hits="{ row }">{{ num(row.hits) }}</template>
         <template #cell-updated_at="{ row }">{{ fmtTime(row.updated_at) }}</template>
-        <template #cell-ops="{ row }"><span v-if="auth.isAdmin" class="row"><a class="link" @click="editMem(row)">修改</a><a class="link" style="color:#db5361" @click="deleteMem(row)">删除</a></span><span v-else class="muted">—</span></template>
+        <template #cell-ops="{ row }"><span v-if="auth.has('sys.learning')" class="row"><a class="link" @click="editMem(row)">修改</a><a class="link" style="color:#db5361" @click="deleteMem(row)">删除</a></span><span v-else class="muted">—</span></template>
       </TgTable>
-      <div class="table-footer"><span>按需求相关度在 600 字预算内挑记忆拼进生成 Prompt，快照写入任务记录</span><button v-if="auth.isAdmin" type="button" class="btn danger small" @click="clearMems">一键清空</button></div>
+      <TgPager v-model:page="mPage" v-model:size="mSize" :total="mTotal" />
+      <div class="table-footer" style="border-top:0;padding-top:0"><span>按需求相关度在 600 字预算内挑记忆拼进生成 Prompt，快照写入任务记录</span><button v-if="auth.has('sys.learning')" type="button" class="btn danger small" @click="clearMems">一键清空</button></div>
     </template>
     <div v-else class="panel-pad">
       <div class="grid-2">

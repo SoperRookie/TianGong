@@ -6,7 +6,8 @@ import { api } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import { useUiStore } from '@/stores/ui'
 import { fmtTime } from '@/utils/format'
-import { TgTable, TgBadge, TgPrio, TgSeg, TgDrawer, TgEmpty } from '@/components/ui'
+import { TgTable, TgBadge, TgPrio, TgSeg, TgDrawer, TgEmpty, TgPager } from '@/components/ui'
+import { usePager } from '@/utils/usePager'
 import CaseSteps from './CaseSteps.vue'
 const props = defineProps({ plan: { type: Object, required: true }, canManage: Boolean })
 const emit = defineEmits(['reload', 'go'])
@@ -24,6 +25,7 @@ const rows = computed(() => props.plan.items.filter(i => {
   if (kw.value && !`${i.case_id} ${i.title} ${i.module}`.toLowerCase().includes(kw.value.trim().toLowerCase())) return false
   return true
 }))
+const { page, size, total, rows: pageRows } = usePager(rows, { resetOn: [module, assignee, result, kw] })
 const cnt = s => props.plan.items.filter(i => s === 'todo' ? !results.value[i.item_id] : s === 'mine' ? i.assignee === auth.me : results.value[i.item_id]?.status === s).length
 const segItems = computed(() => [['', '全部', props.plan.items.length], ['mine', '分配给我', cnt('mine')], ['todo', '本轮未执行', cnt('todo')], ['pass', '通过', cnt('pass')], ['fail', '失败', cnt('fail')], ['blocked', '阻塞', cnt('blocked')], ['skipped', '跳过', cnt('skipped')]])
 const cols = [{ key: 'case_id', title: '编号 / 版本', w: '190px' }, { key: 'title', title: '标题' }, { key: 'module', title: '模块', w: '170px' }, { key: 'priority', title: '优先级', w: '64px' }, { key: 'assignee', title: '执行人', w: '120px' }, { key: 'result', title: '最近结果', w: '160px' }, { key: 'ops', title: '操作', w: '100px' }]
@@ -44,7 +46,7 @@ const assignTitle = i => (i.assign_log || []).map(l => `${l.prev || '—'} → $
     <span class="grow" /><span class="small muted">{{ rows.length }} / {{ plan.items.length }} 条</span>
     <button v-if="canManage" type="button" class="btn small" @click="emit('go', 'candidates')">＋ 加入用例</button>
   </div>
-  <TgTable :cols="cols" :rows="rows" row-key="item_id" dense empty="计划内还没有用例" :empty-hint="canManage ? '去「候选池」页签加入已通过的正式用例，或让 AI 挑选。' : ''">
+  <TgTable :cols="cols" :rows="pageRows" row-key="item_id" dense empty="计划内还没有用例" :empty-hint="canManage ? '去「候选池」页签加入已通过的正式用例，或让 AI 挑选。' : ''">
     <template #cell-case_id="{ row }"><span class="mono">{{ row.case_id }}</span><div class="sub">快照 v{{ row.version_no }} · 加入 {{ row.added_by }} {{ fmtTime(row.added_at).slice(0, 10) }}</div></template>
     <template #cell-title="{ row }"><span class="link" style="font-weight:600" @click="viewing = row">{{ row.title }}</span></template>
     <template #cell-module="{ row }"><span class="small">{{ row.module || '—' }}</span></template>
@@ -62,6 +64,7 @@ const assignTitle = i => (i.assign_log || []).map(l => `${l.prev || '—'} → $
       <template v-if="canManage"> <span v-if="hasRecord(row)" class="muted tiny" style="margin-left:6px" title="有执行记录不可移出">移出</span><span v-else class="link" style="margin-left:6px" @click="remove(row)">移出</span></template>
     </template>
   </TgTable>
+  <TgPager v-model:page="page" v-model:size="size" :total="total" auto />
   <TgDrawer :model-value="!!viewing" :title="viewing?.title || ''" :sub="viewing ? `${viewing.case_id} · 快照 v${viewing.version_no} · ${viewing.module}` : ''" @update:modelValue="v => { if (!v) viewing = null }">
     <template v-if="viewing">
       <div class="row" style="margin-bottom:10px"><TgPrio :p="viewing.priority" /><span class="tag">{{ viewing.module || '无模块' }}</span><span class="tiny muted">执行人 {{ viewing.assignee || '未分配' }}</span></div>
