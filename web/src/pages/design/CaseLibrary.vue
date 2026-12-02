@@ -58,7 +58,7 @@ const termTabs = computed(() => {
   return [{ key: '', label: '全部端', count: list.length }, ...orderTerminalKeys(Object.keys(counts)).map(k => ({ key: k, label: terminalLabel(k), count: counts[k] }))]
 })
 const cols = [{ key: 'case_id', title: '编号', w: '150px' }, { key: 'title', title: '标题' }, { key: 'module', title: '模块', w: '150px' }, { key: 'priority', title: '优先级', w: '64px' }, { key: 'project', title: '项目', w: '120px' }, { key: 'terminal', title: '端', w: '90px' }, { key: 'review', title: '状态', w: '96px' }, { key: 'exec', title: '最近执行', w: '150px' }, { key: 'version', title: '版本', w: '56px' }]
-const canDeleteAny = computed(() => auth.isAdmin)
+const canDeleteAny = computed(() => auth.has('data.delete'))
 const selRows = computed(() => (data.value?.cases || []).filter(r => selected.value.has(r.uid)))
 function openRow(r) { drawer.value = { open: true, row: r } }
 

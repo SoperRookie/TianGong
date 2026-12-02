@@ -6,6 +6,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { api } from '@/api/client'
 import { useLoad } from '@/utils/useLoad'
 import { useKeys } from '@/utils/useKeys'
+import { usePager, groupRows, makeSetQ } from '@/utils/usePager'
 import { useScopeStore } from '@/stores/scope'
 import { useAuthStore } from '@/stores/auth'
 import { useUiStore } from '@/stores/ui'
@@ -13,7 +14,7 @@ import { useBadgeStore } from '@/stores/badge'
 import { terminalLabel } from '@/utils/terminals'
 import { PRIORITIES } from '@/utils/status'
 import { fmtTime } from '@/utils/format'
-import { TgSeg, TgTabs, TgEmpty, TgDropdown, TgDialog, TgField, TgBadge, TgPrio } from '@/components/ui'
+import { TgSeg, TgTabs, TgEmpty, TgDropdown, TgDialog, TgField, TgBadge, TgPrio, TgPager } from '@/components/ui'
 import WbShell from './components/WbShell.vue'
 import WbTaskPicker from './components/WbTaskPicker.vue'
 import WbRejectForm from './components/WbRejectForm.vue'
@@ -35,7 +36,7 @@ const project = computed(() => task.value?.context?.project || scope.project)
 const can = a => auth.can(project.value, a)
 const completed = computed(() => task.value?.status === 'completed')
 const canReview = computed(() => can('case.review') && completed.value), canEdit = computed(() => can('case.edit') && completed.value), canAi = computed(() => can('case.ai') && completed.value), canExport = computed(() => can('case.export'))
-const canDelete = computed(() => canEdit.value && (auth.isAdmin || auth.accessMode === 'members'))
+const canDelete = computed(() => canEdit.value && auth.has('data.delete'))
 const me = computed(() => auth.me)
 const taskTitle = computed(() => task.value?.context?.requirement_title || (task.value?.sources || []).join('、') || tid.value)
 const DEFAULT_RV = { status: 'pending', comment: '', reject_count: 0, locked: false }
@@ -45,12 +46,13 @@ const pointMap = computed(() => { const m = {}; for (const e of task.value?.anal
 const pointText = id => pointMap.value[id] || ''
 
 /* ---------- URL 状态 ---------- */
-const setQ = patch => { const q = { ...route.query, ...patch }; Object.keys(q).forEach(k => (q[k] === '' || q[k] == null) && delete q[k]); router.replace({ query: q }) }
-const tab = computed({ get: () => route.query.tab || 'cases', set: v => setQ({ tab: v === 'cases' ? '' : v, sel: '' }) })
-const filter = computed({ get: () => route.query.filter || 'pending', set: v => setQ({ filter: v === 'pending' ? '' : v }) })
-const terminal = computed({ get: () => route.query.terminal ?? scope.terminal ?? '', set: v => { setQ({ terminal: v }); if (scope.terminal !== v) scope.setTerminal(v) } })
-watch(() => scope.terminal, v => { if ((route.query.terminal || '') !== (v || '')) setQ({ terminal: v }) })
+const setQ = makeSetQ(route, router)
+const tab = computed({ get: () => route.query.tab || 'cases', set: v => setQ({ tab: v === 'cases' ? '' : v, sel: '', page: '' }) })
+const filter = computed({ get: () => route.query.filter || 'pending', set: v => setQ({ filter: v === 'pending' ? '' : v, page: '' }) })
+const terminal = computed({ get: () => route.query.terminal ?? scope.terminal ?? '', set: v => { setQ({ terminal: v, page: '' }); if (scope.terminal !== v) scope.setTerminal(v) } })
+watch(() => scope.terminal, v => { if ((route.query.terminal || '') !== (v || '')) setQ({ terminal: v, page: '' }) })
 const sel = computed({ get: () => route.query.sel || '', set: v => setQ({ sel: v }) })
+const page = computed({ get: () => Math.max(1, +route.query.page || 1), set: v => setQ({ page: v > 1 ? String(v) : '' }) })
 const q = ref(''), prio = ref('')
 
 /* ---------- 筛选 ---------- */
@@ -61,9 +63,19 @@ const shown = computed(() => {
   return inScope.value.filter(c => (filter.value === 'all' || c.st === filter.value) && (!prio.value || c.priority === prio.value)
     && (!kw || `${c.case_id} ${c.title} ${c.module} ${c.keywords || ''} ${c.precondition || ''} ${(c.point_ids || []).join(' ')} ${(c.steps || []).map(s => `${s.action} ${s.expected}`).join(' ')}`.toLowerCase().includes(kw)))
 })
-const groups = computed(() => { const m = new Map(); shown.value.forEach(c => { if (!m.has(c.module)) m.set(c.module, []); m.get(c.module).push(c) }); return [...m.entries()] })
+/* 左列表分页：按筛选结果切片再按模块分组；选中项变化时翻到它所在页，翻页时选中新页第一条；搜索 / 优先级 / 模块筛选变化回第 1 页 */
+const { size: pageSize, total: pageTotal, cur: curPage, rows: pageCases, pageOf } = usePager(shown, { page })
+watch([q, prio, () => scope.module], () => { if (page.value !== 1 && tab.value === 'cases') page.value = 1 })
+const groups = computed(() => groupRows(pageCases.value, c => c.module))
 const cur = computed(() => cases.value.find(c => c.uid === sel.value) || null)
-watch([shown, loading], () => { if (loading.value || tab.value !== 'cases') return; if (!cur.value || !shown.value.some(c => c.uid === sel.value)) { const first = shown.value[0]; if (first && first.uid !== sel.value) sel.value = first.uid } })
+let located = false
+watch([pageCases, loading], () => {
+  if (loading.value || tab.value !== 'cases') return
+  const onPage = pageCases.value.some(c => c.uid === sel.value)
+  if (!located) { located = true; if (sel.value && !onPage && shown.value.some(c => c.uid === sel.value)) { page.value = pageOf(c => c.uid === sel.value); return } }
+  if (!cur.value || !onPage) { const first = pageCases.value[0]; if (first && first.uid !== sel.value) sel.value = first.uid }
+})
+function goPage(p) { setQ({ page: p > 1 ? String(p) : '', sel: '' }) }
 watch([cases, () => scope.flatModules], () => { if (!task.value) return; const counts = {}; scope.flatModules.forEach(n => { counts[n.name] = cases.value.filter(c => (c.module || '').includes(n.name)).length }); scope.moduleCounts = counts }, { immediate: true })
 onBeforeUnmount(() => { scope.moduleCounts = null; stopEditing() })
 const terminalTabs = computed(() => {
@@ -77,7 +89,7 @@ const holder = computed(() => (task.value?.editing || []).find(e => e.kind === '
 const mode = ref(''), busy = ref(false), hints = ref([]), conflict = ref('')
 const checked = ref(new Set())
 const scrollTo = id => setTimeout(() => document.querySelector(`[data-uid="${id}"]`)?.scrollIntoView({ block: 'nearest' }), 30)
-function select(id) { sel.value = id; mode.value = ''; scrollTo(id) }
+function select(id) { const p = pageOf(x => x.uid === id); setQ({ sel: id, page: p > 1 ? String(p) : '' }); mode.value = ''; scrollTo(id) }
 function move(d) { const list = shown.value; if (!list.length) return; const i = list.findIndex(c => c.uid === sel.value); select(list[(i + d + list.length) % list.length].uid) }
 function fail(e, prefix = '') { if (e.status === 409) { conflict.value = e.message; session.note(`${prefix}冲突：${e.message}`, 'err') } else session.note(`${prefix}失败：${e.message}`, 'err') }
 async function review(items) {
@@ -222,6 +234,10 @@ const lastFix = computed(() => [...(task.value?.fix_log || [])].reverse().find(f
 const openDup = computed(() => (task.value?.case_dup_pairs || []).filter(d => d.status === 'open').length)
 const logs = computed(() => [...(task.value?.review_log || [])].reverse())
 const logSel = computed(() => logs.value[Number(route.query.sel) || 0] || null)
+const logIdx = computed(() => logs.value.map((l, i) => ({ l, i })))
+const { size: logSize, total: logTotal, cur: logPage, rows: pageLogs, pageOf: logPageOf } = usePager(logIdx, { page })
+function goLogPage(p) { setQ({ page: p > 1 ? String(p) : '', sel: String((p - 1) * logSize.value) }) }
+watch([pageLogs, loading], () => { if (loading.value || tab.value !== 'log' || !logs.value.length) return; const i = Number(route.query.sel) || 0; if (!pageLogs.value.some(x => x.i === i)) page.value = logPageOf(x => x.i === i) || 1 })
 const ACTS = { approve: '通过', reject: '驳回', modify: '修改', delete: '删除', unlock: '解锁', submit: '提交评审', restore: '恢复版本', restore_bin: '回收站恢复', final: '终稿覆盖' }
 const tabs = computed(() => [
   { key: 'cases', label: '用例', count: cases.value.length }, { key: 'dup', label: '疑似重复', count: openDup.value },
@@ -281,6 +297,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
           </template>
           <TgEmpty v-if="!groups.length" :title="filter === 'pending' ? '待审已清空' : '这一类为空'" hint="切到「全部」或调整端 / 模块筛选" />
         </div>
+        <TgPager compact auto :page="curPage" :size="pageSize" :total="pageTotal" @update:page="goPage" @update:size="v => { pageSize = v; goPage(1) }" />
       </template>
       <template v-if="tab === 'cases'" #detail>
         <template v-if="cur">
@@ -300,9 +317,9 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
         <div v-else-if="tab === 'fix'" class="panel panel-pad"><WbFixProposals :pf="pf" :last-fix="lastFix" :busy="busy" :can-confirm="can('case.edit')" @confirm="confirmFix" /><div v-if="!pf && stat.rejected && canAi" class="row mt"><button type="button" class="btn primary" :disabled="busy" @click="fixCases">AI 定点修改驳回用例（{{ stat.rejected }}）</button></div></div>
         <div v-else-if="tab === 'log'" class="workbench">
           <div class="panel list-pane"><div class="list-scroll">
-            <div v-for="(l, i) in logs" :key="i" class="item" :class="{ sel: i === (Number(route.query.sel) || 0) }" @click="sel = String(i)"><TgBadge :status="l.action === 'approve' ? 'approved' : l.action === 'reject' ? 'rejected' : l.action === 'modify' ? 'modified' : ''" :text="ACTS[l.action] || l.action" /><span class="ttl">{{ l.case_id }} · {{ l.by }}</span><span class="tiny muted">{{ fmtTime(l.at) }}</span></div>
+            <div v-for="{ l, i } in pageLogs" :key="i" class="item" :class="{ sel: i === (Number(route.query.sel) || 0) }" @click="sel = String(i)"><TgBadge :status="l.action === 'approve' ? 'approved' : l.action === 'reject' ? 'rejected' : l.action === 'modify' ? 'modified' : ''" :text="ACTS[l.action] || l.action" /><span class="ttl">{{ l.case_id }} · {{ l.by }}</span><span class="tiny muted">{{ fmtTime(l.at) }}</span></div>
             <TgEmpty v-if="!logs.length" title="还没有评审记录" />
-          </div></div>
+          </div><TgPager compact auto :page="logPage" :size="logSize" :total="logTotal" @update:page="goLogPage" @update:size="v => { logSize = v; goLogPage(1) }" /></div>
           <div class="panel panel-pad detail-pane">
             <template v-if="logSel">
               <div class="detail-top"><span class="id">{{ logSel.case_id }}</span><TgBadge :text="ACTS[logSel.action] || logSel.action" color="blue" /><span class="meta">{{ logSel.by }} · {{ fmtTime(logSel.at) }}</span></div>

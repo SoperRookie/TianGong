@@ -2,7 +2,8 @@
 /* 需求盲区处置：左列表（待处置 / 全部 + 勾选批量）右详情（转待确认事项 / 转测试点 / 需求已说明 / 忽略 / 重开）。 */
 import { ref, computed, watch } from 'vue'
 import { fmtTime } from '@/utils/format'
-import { TgSeg, TgEmpty, TgBadge, TgField } from '@/components/ui'
+import { TgSeg, TgEmpty, TgBadge, TgField, TgPager } from '@/components/ui'
+import { usePager } from '@/utils/usePager'
 import { DIMENSIONS } from './WbSession'
 const props = defineProps({
   items: { type: Array, default: () => [] }, tid: { type: String, required: true }, sel: { type: String, default: '' },
@@ -14,8 +15,19 @@ const STATUS = { open: ['待处置', 'orange'], question: ['已转待确认事�
 const filter = ref('open'), checked = ref(new Set())
 const action = ref('to_point'), note = ref(''), level = ref('must'), module = ref(''), point = ref(''), dimension = ref(''), err = ref('')
 const shown = computed(() => props.items.filter(b => filter.value === 'all' || b.status === filter.value))
-const cur = computed(() => props.items.find(b => b.bs_id === props.sel) || shown.value[0] || null)
-watch(shown, list => { if (list.length && !list.some(b => b.bs_id === props.sel)) emit('select', list[0].bs_id) }, { immediate: true })
+/* 列表分页：选中项不在当前页时翻到它那页；翻页选中新页第一条 */
+const { page, size, total, rows: pageRows, locate } = usePager(shown, { resetOn: [filter] })
+const cur = computed(() => props.items.find(b => b.bs_id === props.sel) || pageRows.value[0] || null)
+let paging = false   // 用户点了翻页：select 已发给父页，props.sel 更新前不要把页翻回去
+const onPage = () => pageRows.value.some(b => b.bs_id === props.sel), inShown = () => shown.value.some(b => b.bs_id === props.sel)
+watch(pageRows, list => {
+  if (!list.length) return
+  if (onPage()) { paging = false; return }
+  if (paging) return
+  if (inShown()) locate(b => b.bs_id === props.sel); else emit('select', list[0].bs_id)
+}, { immediate: true })
+watch(() => props.sel, () => { paging = false; if (props.sel && !onPage() && inShown()) locate(b => b.bs_id === props.sel) })
+function goPage(p) { paging = true; page.value = p; const first = pageRows.value[0]; if (first) emit('select', first.bs_id) }
 watch(cur, b => { note.value = ''; err.value = ''; module.value = b?.module || ''; point.value = b?.text || ''; dimension.value = ''; action.value = b?.status === 'open' || b?.ai_resolved ? 'to_point' : 'reopen' }, { immediate: true })
 const openCount = computed(() => props.items.filter(b => b.status === 'open').length)
 function toggle(id) { const s = new Set(checked.value); s.has(id) ? s.delete(id) : s.add(id); checked.value = s }
@@ -49,7 +61,7 @@ const needEdit = a => a === 'to_point' || a === 'to_question'
         </div>
       </div>
       <div class="list-scroll">
-        <div v-for="b in shown" :key="b.bs_id" class="item bs-item" :class="{ sel: cur && cur.bs_id === b.bs_id, ok: b.status !== 'open' }" @click="emit('select', b.bs_id)">
+        <div v-for="b in pageRows" :key="b.bs_id" class="item bs-item" :class="{ sel: cur && cur.bs_id === b.bs_id, ok: b.status !== 'open' }" @click="emit('select', b.bs_id)">
           <input type="checkbox" :checked="checked.has(b.bs_id)" @click.stop @change="toggle(b.bs_id)" />
           <span class="st"></span>
           <div class="bs-txt"><div class="ttl">{{ b.text }}</div><div class="tiny muted" v-if="b.module || b.ref">{{ b.ref || b.module }}</div></div>
@@ -57,6 +69,7 @@ const needEdit = a => a === 'to_point' || a === 'to_question'
         </div>
         <TgEmpty v-if="!shown.length" title="没有需求盲区" :hint="items.length ? '切到「全部」查看已处置的' : '拆解时模型没有标出「需求未说明」的点'" />
       </div>
+      <TgPager compact auto :page="page" :size="size" :total="total" @update:page="goPage" @update:size="v => { size = v; goPage(1) }" />
     </div>
     <div class="panel panel-pad detail-pane">
       <template v-if="cur">

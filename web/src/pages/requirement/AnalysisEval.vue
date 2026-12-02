@@ -60,10 +60,10 @@ async function delSample(s) {
 <template>
   <PageHeading title="需求分析评测" sub="把「AI 理解需求的准确率」变成可反复测量的数字：评测集 = 需求原文 + 人工确认的标准答案；每次改 Prompt / 换模型跑一遍回归评测，比较准确率、捏造率、理解错率、遗漏率。">
     <template #actions>
-      <button v-if="auth.isAdmin" type="button" class="btn primary" :disabled="!!data?.running || !(data?.samples || []).length" @click="runOpen = true">{{ data?.running ? `评测进行中 ${data.running.done}/${data.running.total}` : `运行回归评测${selected.size ? `（已选 ${selected.size}）` : scope.project ? '（本项目）' : ''}` }}</button>
+      <button v-if="auth.has('sys.eval')" type="button" class="btn primary" :disabled="!!data?.running || !(data?.samples || []).length" @click="runOpen = true">{{ data?.running ? `评测进行中 ${data.running.done}/${data.running.total}` : `运行回归评测${selected.size ? `（已选 ${selected.size}）` : scope.project ? '（本项目）' : ''}` }}</button>
     </template>
   </PageHeading>
-  <div v-if="!auth.isAdmin" class="attention">需求分析评测仅系统管理员可用</div>
+  <div v-if="!auth.has('sys.eval')" class="attention">需求分析评测仅系统管理员可用</div>
   <template v-else>
     <div v-if="error" class="err-box">{{ error.message }}</div>
     <div v-if="data?.running" class="information" style="margin-bottom:12px"><span class="spinner" /> 评测进行中 {{ data.running.done }}/{{ data.running.total }} <router-link class="link" :to="{ name: 'eval-run', params: { id: data.running.run_id } }">查看进度 →</router-link></div>

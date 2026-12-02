@@ -4,19 +4,21 @@ import { ref, computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { api } from '@/api/client'
 import { useLoad } from '@/utils/useLoad'
+import { usePager } from '@/utils/usePager'
 import { useScopeStore } from '@/stores/scope'
 import { useAuthStore } from '@/stores/auth'
 import { useUiStore } from '@/stores/ui'
 import { FAIL_REASONS } from '@/utils/consts'
-import { PageHeading, TgPanel, TgTable, TgBadge, TgPrio, TgSeg, TgEmpty, TgDialog, TgField, TgIcon } from '@/components/ui'
+import { PageHeading, TgPanel, TgTable, TgBadge, TgPrio, TgSeg, TgEmpty, TgDialog, TgField, TgIcon, TgPager } from '@/components/ui'
 const router = useRouter(), scope = useScopeStore(), auth = useAuthStore(), ui = useUiStore()
 const tab = ref('todo')
 const { data, loading, error, reload } = useLoad(() => api.get('/api/v1/plans/my-items', { include_done: 'true' }))
 const all = computed(() => (data.value?.items || []).filter(x => !scope.project || x.project === scope.project))
 const rows = computed(() => tab.value === 'all' ? all.value : all.value.filter(x => !x.result))
+const { page, size, total, rows: pageRows } = usePager(rows, { resetOn: [tab, () => scope.project] })
 const groups = computed(() => {
   const g = new Map()
-  rows.value.forEach(x => { const k = `${x.plan_id}:${x.run_id || ''}`; if (!g.has(k)) g.set(k, { key: k, plan_id: x.plan_id, plan_name: x.plan_name, project: x.project, plan_status: x.plan_status, run_id: x.run_id, run_name: x.run_name, run_active: x.run_active, items: [] }); g.get(k).items.push(x) })
+  pageRows.value.forEach(x => { const k = `${x.plan_id}:${x.run_id || ''}`; if (!g.has(k)) g.set(k, { key: k, plan_id: x.plan_id, plan_name: x.plan_name, project: x.project, plan_status: x.plan_status, run_id: x.run_id, run_name: x.run_name, run_active: x.run_active, items: [] }); g.get(k).items.push(x) })
   return [...g.values()]
 })
 const cols = [{ key: 'case_id', title: '用例', w: '220px' }, { key: 'priority', title: '优先级', w: '64px' }, { key: 'module', title: '模块' }, { key: 'result', title: '本轮结果', w: '110px' }, { key: 'ops', title: '操作', w: '220px' }]
@@ -67,6 +69,7 @@ async function newRun(g) {
         </template>
       </TgTable>
     </div>
+    <TgPager v-model:page="page" v-model:size="size" :total="total" auto />
   </TgPanel>
   <TgDialog :model-value="!!dlg" :title="form.status === 'fail' ? '记录失败' : '记录阻塞'" :ok="form.status === 'fail' ? '记录失败' : '记录阻塞'" danger :busy="busy" @update:modelValue="v => { if (!v) dlg = null }" @ok="confirmDlg">
     <div v-if="dlg" class="small" style="margin-bottom:10px"><span class="mono">{{ dlg.x.case_id }}</span> {{ dlg.x.title }}</div>

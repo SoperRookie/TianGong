@@ -43,6 +43,7 @@ async def test_三层入库_可见性_检索隔离(client, auth_on):
         await client.post("/api/v1/projects", headers=admin, json={"name": p})
     await client.put("/api/v1/projects/A/members", headers=admin, json={"username": "lead", "role": "test_lead"})
     await client.put("/api/v1/projects/A/members", headers=admin, json={"username": "t1", "role": "tester"})
+    app.state.auth.set_role("t1", "tester")   # 能做什么看全局角色
     lead, t1 = await _login(client, "lead", "pass123"), await _login(client, "t1", "pass123")
 
     # 公共层仅管理员；项目层需 knowledge.manage（测试人员不可）；模块层需指定模块
@@ -64,7 +65,11 @@ async def test_三层入库_可见性_检索隔离(client, auth_on):
     assert (await client.post("/api/v1/knowledge/search", headers=t1, json={"query": "投注", "space": "B"})).status_code == 403
     hits = (await client.post("/api/v1/knowledge/search", headers=t1, json={"query": "投注", "top_k": 10})).json()["hits"]
     assert {h["doc_id"] for h in hits} == {pub["doc_id"]}
-    # 删除权限：项目层由负责人删，公共层仅管理员
+    # 删除权限：项目层要「删除项目内数据」权限（普通成员没有，勾上才行），公共层要「公共知识库」权限
+    assert (await client.delete(f"/api/v1/knowledge/docs/{a_doc['doc_id']}", headers=lead)).status_code == 403
+    role = (await client.post("/api/v1/roles", headers=admin, json={
+        "name": "项目负责人", "level": "project", "permissions": ["knowledge.view", "knowledge.manage", "data.delete"]})).json()
+    app.state.auth.set_role("lead", role["key"])
     assert (await client.delete(f"/api/v1/knowledge/docs/{pub['doc_id']}", headers=lead)).status_code == 403
     assert (await client.delete(f"/api/v1/knowledge/docs/{b_doc['doc_id']}", headers=lead)).status_code == 403
     assert (await client.delete(f"/api/v1/knowledge/docs/{a_doc['doc_id']}", headers=lead)).status_code == 200

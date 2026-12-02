@@ -5,7 +5,8 @@ import { api } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import { useUiStore } from '@/stores/ui'
 import { pct } from '@/utils/format'
-import { TgTable, TgPrio, TgBadge, TgPanel, TgEmpty } from '@/components/ui'
+import { TgTable, TgPrio, TgBadge, TgPanel, TgEmpty, TgPager } from '@/components/ui'
+import { usePager } from '@/utils/usePager'
 import RunBar from './RunBar.vue'
 const props = defineProps({ plan: { type: Object, required: true }, canAssign: Boolean })
 const emit = defineEmits(['reload'])
@@ -17,6 +18,7 @@ onMounted(async () => { try { info.value = await api.get(`${base.value}/assignee
 const latest = computed(() => props.plan.runs?.length ? props.plan.runs[props.plan.runs.length - 1] : null)
 const results = computed(() => latest.value?.results || {})
 const rows = computed(() => props.plan.items.filter(i => (!filterModule.value || (i.module || '') === filterModule.value) && (filterAssignee.value === '__none' ? !i.assignee : !filterAssignee.value || i.assignee === filterAssignee.value)))
+const { page, size, total, rows: pageRows } = usePager(rows, { resetOn: [filterModule, filterAssignee] })
 const assigneesInPlan = computed(() => [...new Set(props.plan.items.map(i => i.assignee).filter(Boolean))].sort())
 const cols = [{ key: 'case_id', title: '编号', w: '180px' }, { key: 'title', title: '标题' }, { key: 'module', title: '模块', w: '160px' }, { key: 'priority', title: '优先级', w: '64px' }, { key: 'assignee', title: '当前执行人', w: '130px' }, { key: 'result', title: '本轮结果', w: '90px' }]
 const expectedOf = ids => Object.fromEntries(props.plan.items.filter(i => ids.includes(i.item_id)).map(i => [i.item_id, i.assignee || null]))
@@ -72,13 +74,14 @@ const pcols = [{ key: 'username', title: '执行人' }, { key: 'assigned', title
     <select v-model="filterAssignee" class="select"><option value="">执行人：全部</option><option value="__none">未分配</option><option v-for="a in assigneesInPlan" :key="a" :value="a">{{ a }}</option></select>
     <span class="grow" /><span class="small muted">{{ rows.length }} / {{ plan.items.length }} 条 · 已分配 {{ plan.summary?.assigned || 0 }}</span>
   </div>
-  <TgTable :cols="cols" :rows="rows" row-key="item_id" dense :selectable="canAssign" v-model:selected="selected" empty="没有用例">
+  <TgTable :cols="cols" :rows="pageRows" row-key="item_id" dense :selectable="canAssign" v-model:selected="selected" empty="没有用例">
     <template #cell-case_id="{ row }"><span class="mono">{{ row.case_id }}</span></template>
     <template #cell-module="{ row }"><span class="small">{{ row.module || '—' }}</span></template>
     <template #cell-priority="{ row }"><TgPrio :p="row.priority" /></template>
     <template #cell-assignee="{ row }"><template v-if="row.assignee">{{ row.assignee }}<span v-if="row.assignee === auth.me" class="tag" style="margin-left:4px">我</span></template><span v-else class="muted">未分配 · 执行即认领</span></template>
     <template #cell-result="{ row }"><TgBadge v-if="results[row.item_id]" :status="results[row.item_id].status" /><span v-else class="muted">—</span></template>
   </TgTable>
+  <TgPager v-model:page="page" v-model:size="size" :total="total" auto />
   <TgPanel class="mt" title="按执行人统计" :hint="latest ? `以最近一轮「${latest.name}」为准；代执行计入实际执行人` : '还没有执行轮次，只统计分配'">
     <TgTable :cols="pcols" :rows="people" row-key="username" dense empty="还没有分配">
       <template #cell-username="{ row }"><b>{{ row.username }}</b></template>

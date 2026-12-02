@@ -154,7 +154,7 @@ def normalize_points(modules: list[dict]) -> list[dict]:
                     item["ref"] = ref
                 # 保留实体字段（已实体化的测试点二次归一化时不丢状态）
                 for key in ("tp_id", "status", "locked", "comment", "reject_count", "source", "warnings",
-                            "version", "basis", "combo_from", "ai_review", "terminal", "scenario", *REJECT_FIELDS):
+                            "version", "basis", "combo_from", "ai_review", "terminal", "scenario", "merged_from", *REJECT_FIELDS):
                     if key in p:
                         item[key] = p[key]
                 points.append(item)

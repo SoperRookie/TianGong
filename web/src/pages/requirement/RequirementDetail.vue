@@ -55,7 +55,7 @@ const go = s => router.replace({ name: 'req-detail', params: { id: id.value, ste
 const canEdit = computed(() => r.value && auth.can(r.value.project, 'requirement.edit'))
 const canAI = computed(() => r.value && auth.can(r.value.project, 'requirement.ai'))
 const canDesign = computed(() => r.value && auth.can(r.value.project, 'point.ai'))
-const canDelete = computed(() => auth.isAdmin || (auth.accessMode === 'members' && canEdit.value))
+const canDelete = computed(() => auth.has('data.delete') && canEdit.value)
 const must = computed(() => r.value?.blocking_questions || 0)
 const steps = computed(() => {
   const x = r.value; if (!x) return []

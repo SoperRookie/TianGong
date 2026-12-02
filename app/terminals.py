@@ -1,4 +1,4 @@
-"""端（终端 / 系统面）的定义与判定：H5 / 游戏后台管理 / 商户后台 / 通用 / 端到端 / 其他。
+"""端（终端 / 系统面）的定义与判定：PC/H5 通用 / PC / H5 / 游戏后台管理 / 商户后台 / 通用 / 端到端 / 其他。
 
 一份需求通常同时写了几个端（H5 用户侧、活动运营的游戏后台、商户管理后台），提取完要按端汇总看总需求，拆解出的测试点要按端
 分列表审核、按端单独生成用例、按端单独导出。
@@ -11,6 +11,12 @@
 1. 需求提取时模型识别端并按整理稿的顶层章节（文件夹 / 页面）归端（Prompt `terminal_classify`），人可在提取页改、也可新建端；
 2. 任务拆解时模块名按整理稿章节对回章节的端（模块名就是「文件夹-页面-区块」）；
 3. 都对不上的按名字关键词兜底（只认端清单里的端），再兜不住的记「其他」。
+**PC 与 H5 大体相同的需求只出一份**（2026-12）：前台同时有 PC 和 H5 时，两端相同的规则归「PC/H5 通用」（pc_h5）——测试点 / 用例只有
+一份；只有某一端才有的归 PC 或 H5，各自单独审核、生成、导出。两种写法都认：
+- 只写一遍（章节同时适用两端）：章节归 pc_h5，点里只点名一个端的（「PC 端显示…」）归该端特有；
+- PC、H5 各写一遍：拆解后把两端内容相同的测试点合并成一条 pc_h5（被合并的那条留在 merged_from 里可查），剩下的才是各端特有。
+见 share_client_points。
+
 端清单（已知的端）可用 config/terminals.yaml 覆盖（key / label / keywords），没有就用内置三端；它只是识别时的参考与兜底，不是上限。
 """
 
@@ -25,10 +31,18 @@ E2E = "e2e"
 COMMON = "common"
 OTHER = "other"
 
+PC = "pc"
+H5 = "h5"
+PC_H5 = "pc_h5"
+
 _BUILTIN: list[dict] = [
+    {"key": PC_H5, "label": "PC/H5 通用",
+     "keywords": ["pc/h5", "h5/pc", "pc&h5", "h5&pc", "pc、h5", "h5、pc", "pc和h5", "h5和pc", "pc与h5", "h5与pc", "pc+h5", "h5+pc",
+                  "双端", "多端通用"]},
+    {"key": PC, "label": "PC", "keywords": ["pc", "pc端", "web端", "网页端", "网页版", "电脑端", "桌面端"]},
     {"key": "h5", "label": "H5",
      "keywords": ["h5", "前台", "用户端", "用户侧", "玩家端", "玩家侧", "会员端", "移动端", "手机端", "app", "小程序", "客户端", "游戏端",
-                  "游戏大厅", "大厅", "活动页", "活动入口", "c端", "前端页面", "web端", "pc端"]},
+                  "游戏大厅", "大厅", "活动页", "活动入口", "c端", "前端页面"]},
     {"key": "game_admin", "label": "游戏后台管理",
      "keywords": ["游戏后台", "活动运营后台", "运营后台", "总后台", "平台后台", "游戏管理", "运营管理", "活动后台", "后台管理", "管理后台",
                   "活动配置", "活动设置管理", "派奖", "风控后台"]},
@@ -168,20 +182,163 @@ def classify_name(text: str) -> str | None:
     if not s:
         return None
     allt = terminals()
-    ordered = [t for k in _PRIORITY for t in allt if t["key"] == k] + \
-              [t for t in allt if t["key"] not in (*_PRIORITY, COMMON, E2E, OTHER)] + \
-              [t for t in allt if t["key"] == COMMON]
-    for t in ordered:
+    ends = end_mentions(s) if shared_ready() else set()
+    if ends == {PC, H5}:   # 名字里两个端都点了：两端共用的章节
+        return PC_H5
+
+    def _hit(t: dict) -> bool:
         for kw in t["keywords"]:
             k = kw.lower()
             if not k:
                 continue
             if k.isascii() and k.isalnum():
                 if re.search(rf"(?<![a-z0-9]){re.escape(k)}(?![a-z0-9])", s):
-                    return t["key"]
+                    return True
             elif k in s:
-                return t["key"]
+                return True
+        return False
+
+    for t in [t for k in _PRIORITY for t in allt if t["key"] == k]:   # 后台类先判（后台名字里带 PC 的仍是后台）
+        if _hit(t):
+            return t["key"]
+    if len(ends) == 1:     # 「Web 端 / 个人中心」「移动端首页」这类写法不一的端名
+        return next(iter(ends))
+    for t in [t for t in allt if t["key"] not in (*_PRIORITY, COMMON, E2E, OTHER)] + [t for t in allt if t["key"] == COMMON]:
+        if _hit(t):
+            return t["key"]
     return None
+
+
+# ---- PC 与 H5：相同的只出一份 ----
+
+_PC_RE = re.compile(r"(?<![a-z0-9])pc(?![a-z0-9])|web\s*端|网页端|网页版|电脑端|电脑版|桌面端")
+_H5_RE = re.compile(r"(?<![a-z0-9])h5(?![a-z0-9])|移动端|手机端|手机版|(?<![a-z0-9])wap(?![a-z0-9])|触屏版")
+_END_WORDS_RE = re.compile(r"(?<![a-z0-9])(?:pc|h5|wap)(?![a-z0-9])\s*(?:端|版|页面)?|web\s*端|网页端|网页版|电脑端|电脑版|桌面端|移动端|手机端|手机版|触屏版")
+SHARE_TEXT_SIM = 0.8             # 两端测试点文本（去掉端的字样后）相似到这个程度算同一条
+SHARE_TEXT_SIM_SAME_MODULE = 0.62   # 所在页面 / 区块相同（模块名去掉章节前缀后一致）时放宽到这个值
+
+
+def shared_ready() -> bool:
+    """端清单里 PC、H5、PC/H5 通用三个都在（config/terminals.yaml 覆盖后没有它们就不做通用 / 特有的拆分）。"""
+    keys = terminal_keys()
+    return PC in keys and H5 in keys and PC_H5 in keys
+
+
+def end_mentions(text) -> set[str]:
+    """一段文字里点名了哪个前台端：{pc} / {h5} / {pc, h5} / 空。"""
+    s = str(text or "").lower()
+    out = set()
+    if _PC_RE.search(s):
+        out.add(PC)
+    if _H5_RE.search(s):
+        out.add(H5)
+    return out
+
+
+def _strip_end_words(text) -> str:
+    return _END_WORDS_RE.sub("", str(text or "").lower())
+
+
+def _module_tail(module: str, sections: dict[str, str] | None, titles: list[str] | None) -> str:
+    """模块名去掉「需求标题-」与章节键前缀后的部分（「PC端-登录页-账号登录」→「登录页-账号登录」），用来比对两端是不是同一个页面 / 区块。"""
+    name = (module or "").strip()
+    for title in titles or []:
+        if title and name.startswith(f"{title}-"):
+            name = name[len(title) + 1:]
+            break
+    best = ""
+    for key in sections or {}:
+        if key and (name == key or name.startswith(f"{key}-")) and len(key) > len(best):
+            best = key
+    tail = name[len(best):].lstrip("-") if best else name
+    return re.sub(r"[\s\-—_/›>]+", "", _strip_end_words(tail))
+
+
+def share_client_points(analysis: dict | None) -> dict:
+    """PC 与 H5 相同的测试点只留一份（归「PC/H5 通用」），各端特有的留在各自的端。幂等：处理过的点记在
+    analysis["shared_terminals"]["checked"]，再次调用只看新增的点；人工审过（通过 / 驳回 / 锁定）的点不动。
+
+    一、只写一遍：端是 pc_h5 的点，文字里只点名一个端 → 归该端（「PC 端列表每页 20 条」是 PC 特有）；两端都提或都没提的留在通用。
+    二、各写一遍：PC 的点与 H5 的点去掉端的字样后文本相似（同页面 / 区块时放宽）→ 留 PC 那条改归通用，H5 那条并进它的 merged_from。
+
+    返回本次的 {"merged": n, "pc_only": n, "h5_only": n}（没做任何事返回空 dict）。"""
+    if not analysis or not shared_ready():
+        return {}
+    from app.tasks.points import similarity
+
+    modules = analysis.get("test_points") or []
+    state = analysis.get("shared_terminals") if isinstance(analysis.get("shared_terminals"), dict) else {}
+    checked = set(state.get("checked") or [])
+    rules = analysis.get("terminal_rules") or {}
+    sections, titles = rules.get("sections") or {}, rules.get("titles") or []
+
+    def _open(p: dict) -> bool:   # 还没人工处理过、可以由程序调整端的点
+        return (p.get("source") != E2E and (p.get("status") or "pending") == "pending" and not p.get("locked"))
+
+    fresh: list[str] = []
+    moved = {PC: 0, H5: 0}
+    by_end: dict[str, list[tuple[dict, dict]]] = {PC: [], H5: []}
+    for entry in modules:
+        for p in entry.get("points") or []:
+            if not isinstance(p, dict) or not p.get("tp_id"):
+                continue
+            tp, term = str(p["tp_id"]), point_terminal(p)
+            if term not in (PC, H5, PC_H5):
+                continue
+            is_new = tp not in checked
+            if is_new:
+                fresh.append(tp)
+            if term == PC_H5:
+                if is_new and _open(p) and not p.get("merged_from"):
+                    ends = end_mentions(p.get("point"))
+                    if len(ends) == 1:
+                        end = next(iter(ends))
+                        p["terminal"] = end
+                        moved[end] += 1
+                continue
+            if _open(p):
+                by_end[term].append((entry, p))
+
+    # 各写一遍：PC × H5 配对（至少一边是新点），分数高的先配，一条只配一次
+    cands: list[tuple[float, int, int]] = []
+    tails = {id(e): _module_tail(str(e.get("module") or ""), sections, titles) for e, _ in by_end[PC] + by_end[H5]}
+    texts = {id(p): _strip_end_words(p.get("point")) for _, p in by_end[PC] + by_end[H5]}
+    for i, (pe, pp) in enumerate(by_end[PC]):
+        for j, (he, hp) in enumerate(by_end[H5]):
+            if str(pp["tp_id"]) in checked and str(hp["tp_id"]) in checked:
+                continue
+            if (pp.get("dimension") or "") and (hp.get("dimension") or "") and pp["dimension"] != hp["dimension"]:
+                continue
+            sim = similarity(texts[id(pp)], texts[id(hp)])
+            same_mod = bool(tails[id(pe)]) and tails[id(pe)] == tails[id(he)]
+            if sim >= SHARE_TEXT_SIM or (same_mod and sim >= SHARE_TEXT_SIM_SAME_MODULE):
+                cands.append((sim + (0.2 if same_mod else 0.0), i, j))
+    used_pc: set[int] = set()
+    used_h5: set[int] = set()
+    merged = 0
+    for _, i, j in sorted(cands, key=lambda x: (-x[0], x[1], x[2])):
+        if i in used_pc or j in used_h5:
+            continue
+        used_pc.add(i)
+        used_h5.add(j)
+        (_, pp), (he, hp) = by_end[PC][i], by_end[H5][j]
+        pp["terminal"] = PC_H5
+        pp.setdefault("merged_from", []).append({k: v for k, v in {
+            "terminal": H5, "tp_id": hp.get("tp_id"), "module": str(he.get("module") or ""), "point": hp.get("point"),
+            "ref": hp.get("ref"), "basis": hp.get("basis")}.items() if v})
+        he["points"] = [x for x in he.get("points") or [] if x is not hp]
+        merged += 1
+    if merged:
+        analysis["test_points"] = [e for e in modules if e.get("points")]
+    if not (fresh or merged or moved[PC] or moved[H5]):
+        return {}
+    analysis["shared_terminals"] = {
+        "merged": int(state.get("merged") or 0) + merged,
+        "pc_only": int(state.get("pc_only") or 0) + moved[PC],
+        "h5_only": int(state.get("h5_only") or 0) + moved[H5],
+        "checked": sorted(checked | set(fresh)),
+    }
+    return {"merged": merged, "pc_only": moved[PC], "h5_only": moved[H5]}
 
 
 # ---- 整理稿：顶层章节 → 端 ----

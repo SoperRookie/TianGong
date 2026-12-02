@@ -24,7 +24,7 @@ src/stores/ui.js       ui.toast(msg,{kind,undo}) / ui.error(e) / await ui.confir
 src/stores/badge.js    顶栏角标（工作台聚合接口），写操作后可 badge.refresh(true)
 src/components/ui/     TgIcon TgBadge TgPrio TgPanel TgStat TgTabs TgSeg TgDrawer TgDialog TgEmpty TgPager TgKv TgMd TgDropdown TgField TgTable PageHeading（从 '@/components/ui' 具名导入）
 src/components/shell/  顶栏 / 子导航 / 模块树 / 搜索 / 说明抽屉 / toast / 确认框 / 个人资料
-src/utils/             format(fmtTime fmtAgo fmtSize num pct shortId mdLite copyText) status(STATUS statusOf) consts(REJECT_TYPES FIX_SCOPES FAIL_REASONS…) permissions terminals useLoad useKeys
+src/utils/             format(fmtTime fmtAgo fmtSize num pct shortId mdLite copyText) status(STATUS statusOf) consts(REJECT_TYPES FIX_SCOPES FAIL_REASONS…) permissions terminals useLoad useKeys usePager(usePager groupRows makeSetQ PAGE_SIZES)
 src/pages/<域>/        页面组件（<script setup>）
 src/styles/app.css     v2.3 视觉 token 与全部基础类（来自演示版）；extra.css 补充类
 ```
@@ -68,6 +68,10 @@ async function remove(r) {
 
 1. **工作范围是全局筛选**：列表接口加 `...scope.query`（`project` / `business_line`）；`deps` 里监听 `() => scope.project`。需求 / 设计 / 测试点 / 用例 / 用例库页还要用 `scope.module`、`scope.terminal` 过滤（前端过滤或传参均可），并在有数据时写 `scope.moduleCounts = { 模块名: 数量 }` 给树计数（离开页面时置 null）。
 2. **筛选 / 页签 / 选中项进 URL query**（`router.replace({ query })`），刷新后停在原处。
+   - **列表一律分页**，每页 20 / 50 / 100 / 200（`PAGE_SIZES`）。接口支持 `page / page_size` 的（需求 / 用例库 / 计划 / 用户 / 日志 / 调用 / Prompt）走服务端分页；接口整份返回的用 `usePager(source, { page?, size?, resetOn })` 前端切片（`rows` 当前页、`total`、`pageOf / locate`），筛选条件放进 `resetOn` 回第 1 页。
+   - 列表页页码进 URL（`page` 大于 1 才写，`size` 非默认才写）；详情页签、抽屉等子列表用 `<TgPager auto />`（不超过 20 条且在第 1 页时不渲染），审核工作台左列表用 `compact`。
+   - 按组展示的列表（回收站按任务、分配给我按计划、待确认事项按需求）先按条目分页，再用 `groupRows` 对当前页分组。
+   - 工作台类页面所有 URL 写入走 `makeSetQ(route, router)`：同一轮内多次写入合并成一次 replace，避免互相用过期的 `route.query` 冲掉；选中项与页码一起写（`setQ({ sel, page })`），j / k 跨页、翻页选中新页第一条。
 3. **每页一个主按钮**（页头右上，`btn primary`），危险 / 低频动作收进 `TgDropdown`。删除类动作先 `await ui.confirm(...)`。
 4. **反馈**：成功 `ui.toast('已通过', { undo })`，失败 `ui.error(e)`；审核工作台内不弹 toast，只更新底部状态条。
 5. **权限显隐**：`auth.can(project, 'case.review')`；管理员 `auth.isAdmin`。后端仍校验，前端只隐藏。

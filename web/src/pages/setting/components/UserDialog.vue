@@ -1,11 +1,11 @@
 <script setup>
-/* 用户新建 / 编辑对话框（2.12 / 2.13）：新建填用户名 + 初始口令；编辑改角色 / 资料 / 状态。 */
+/* 用户新建 / 编辑对话框（2.12 / 2.13）：新建填用户名 + 初始口令；编辑改角色 / 资料 / 状态。角色取自角色表（设置 › 角色权限）。 */
 import { ref, reactive, watch } from 'vue'
 import { api } from '@/api/client'
 import { useUiStore } from '@/stores/ui'
 import { useAuthStore } from '@/stores/auth'
 import { TgDialog, TgField } from '@/components/ui'
-const props = defineProps({ modelValue: Boolean, user: { type: Object, default: null } })
+const props = defineProps({ modelValue: Boolean, user: { type: Object, default: null }, roles: { type: Array, default: () => [] } })
 const emit = defineEmits(['update:modelValue', 'saved'])
 const ui = useUiStore(), auth = useAuthStore()
 const form = reactive({ username: '', password: '', role: 'member', name: '', email: '', phone: '', status: 'active' })
@@ -36,12 +36,12 @@ async function save() {
     <div class="form-grid">
       <TgField v-if="!user" label="用户名" required><input v-model="form.username" class="field" autocomplete="off" /></TgField>
       <TgField v-if="!user" label="初始口令" required hint="至少 6 位；告知用户后建议其自行修改"><input v-model="form.password" class="field" type="password" autocomplete="new-password" /></TgField>
-      <TgField label="系统角色"><select v-model="form.role" class="select" :disabled="user && user.username === auth.me"><option value="member">成员</option><option value="admin">系统管理员</option></select></TgField>
+      <TgField label="角色" :hint="roles.find(r => r.key === form.role)?.description || ''"><select v-model="form.role" class="select" :disabled="user && user.username === auth.me"><option v-for="r in roles" :key="r.key" :value="r.key">{{ r.name }}（{{ r.level_label }}）</option><option v-if="!roles.some(r => r.key === form.role)" :value="form.role">{{ form.role }}</option></select></TgField>
       <TgField v-if="user" label="状态"><select v-model="form.status" class="select" :disabled="user.username === auth.me"><option value="active">启用</option><option value="disabled">禁用（会话立即失效）</option></select></TgField>
       <TgField label="姓名"><input v-model="form.name" class="field" /></TgField>
       <TgField label="邮箱"><input v-model="form.email" class="field" type="email" /></TgField>
       <TgField label="手机"><input v-model="form.phone" class="field" /></TgField>
     </div>
-    <div class="information"><span>角色变更 / 禁用 / 重置口令均使该用户全部会话失效；项目角色在项目 › 成员中设置。</span></div>
+    <div class="information"><span>角色决定能做什么（在「设置 › 角色权限」里勾选）；能看到哪些产品线和项目，在产品线成员 / 项目成员里加人。角色变更 / 禁用 / 重置口令均使该用户全部会话失效。</span></div>
   </TgDialog>
 </template>

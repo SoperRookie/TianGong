@@ -7,7 +7,7 @@ export const NAV = [
   { id: 'plan', name: '测试计划', pages: [['plans', '计划列表'], ['exec', '分配给我'], ['reports', '执行报告']] },
   { id: 'ai', name: 'AI 中心', pages: [['aitasks', 'AI 任务'], ['calls', '调用日志'], ['usage', '用量统计'], ['knowledge', '知识库'], ['prompts', 'Prompt'], ['rules', '学习规则与记忆']] },
   { id: 'report', name: '报表', pages: [['report', '项目报表']] },
-  { id: 'setting', name: '设置', pages: [['users', '用户与安全'], ['models', '模型配置'], ['templates', '用例模板'], ['access', '访问控制'], ['audit', '操作日志'], ['system', '系统与部署'], ['features', '功能清单']] },
+  { id: 'setting', name: '设置', pages: [['users', '用户与安全'], ['roles', '角色权限'], ['models', '模型配置'], ['templates', '用例模板'], ['access', '访问控制'], ['audit', '操作日志'], ['system', '系统与部署'], ['features', '功能清单']] },
 ]
 export const PAGE_INFO = {}
 NAV.forEach(g => g.pages.forEach(([k, n]) => { PAGE_INFO[k] = { group: g, title: n } }))

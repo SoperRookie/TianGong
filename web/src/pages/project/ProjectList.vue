@@ -58,7 +58,7 @@ function menu(p) {
     if (p.status === 'archived') items.push({ label: '恢复为进行中', action: () => st(p, 'active') })
     else { if (p.status === 'active') items.push({ label: '暂停', action: () => st(p, 'paused') }); else items.push({ label: '恢复为进行中', action: () => st(p, 'active') }); items.push({ label: '归档', action: () => st(p, 'archived') }) }
   }
-  if (auth.isAdmin) items.push({ divider: true }, { label: '删除…', danger: true, action: () => { delName.value = p.project; delDlg.value = true } })
+  if (auth.has('project.delete')) items.push({ divider: true }, { label: '删除…', danger: true, action: () => { delName.value = p.project; delDlg.value = true } })
   return items
 }
 const reviewed = p => (p.approved || 0) + (p.pending || 0) + (p.rejected || 0)

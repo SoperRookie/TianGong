@@ -63,7 +63,7 @@ const menu = computed(() => {
     items.push({ label: '编辑计划', action: () => { formOpen.value = true } }, { divider: true })
     for (const [k, l] of [['not_started', '未开始'], ['in_progress', '进行中'], ['done', '已完成'], ['archived', '已归档']]) items.push({ label: `置为${l}`, disabled: plan.value?.status === k, action: () => setStatus(k, l) })
   }
-  if (auth.isAdmin) items.push({ divider: true }, { label: '删除计划', danger: true, disabled: (plan.value?.runs.length || 0) > 0, hint: plan.value?.runs.length ? '有执行轮次' : '', action: remove })
+  if (auth.has('data.delete')) items.push({ divider: true }, { label: '删除计划', danger: true, disabled: (plan.value?.runs.length || 0) > 0, hint: plan.value?.runs.length ? '有执行轮次' : '', action: remove })
   return items
 })
 </script>

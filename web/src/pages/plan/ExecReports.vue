@@ -4,11 +4,12 @@ import { ref, computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { api } from '@/api/client'
 import { useLoad } from '@/utils/useLoad'
+import { usePager } from '@/utils/usePager'
 import { useScopeStore } from '@/stores/scope'
 import { useAuthStore } from '@/stores/auth'
 import { useUiStore } from '@/stores/ui'
 import { fmtTime } from '@/utils/format'
-import { PageHeading, TgPanel, TgTable, TgBadge, TgSeg, TgIcon } from '@/components/ui'
+import { PageHeading, TgPanel, TgTable, TgBadge, TgSeg, TgIcon, TgPager } from '@/components/ui'
 import RunBar from './components/RunBar.vue'
 const router = useRouter(), scope = useScopeStore(), auth = useAuthStore(), ui = useUiStore()
 const only = ref(''), kw = ref('')
@@ -28,6 +29,7 @@ const rows = computed(() => (data.value?.runs || []).filter(x => {
   if (kw.value && !`${x.plan.name} ${x.plan.project} ${x.run.name}`.toLowerCase().includes(kw.value.trim().toLowerCase())) return false
   return true
 }))
+const { page, size, total, rows: pageRows } = usePager(rows, { resetOn: [only, kw, () => scope.project, () => scope.line] })
 const cols = [{ key: 'plan', title: '计划' }, { key: 'run', title: '轮次', w: '150px' }, { key: 'exec', title: '执行', w: '200px' }, { key: 'counts', title: '通过 / 失败 / 阻塞 / 跳过', w: '170px' }, { key: 'report', title: '报告', w: '200px' }, { key: 'att', title: '附件', w: '60px' }, { key: 'ops', title: '操作', w: '170px' }]
 const color = c => c === '可发布' ? 'green' : c === '不可发布' ? 'red' : 'orange'
 const open = x => router.push({ name: 'plan-detail', params: { id: x.plan.plan_id, sub: 'report' }, query: { run: x.run.run_id } })
@@ -49,7 +51,7 @@ async function download(x) { try { await api.download(`/api/v1/plans/${x.plan.pl
       <TgSeg v-model="only" :items="[['', '全部轮次', data?.runs.length], ['running', '进行中'], ['has', '已有报告', data?.runs.filter(x => x.run.report).length], ['none', '未生成']]" />
       <input v-model="kw" class="field" style="width:200px" placeholder="搜索计划 / 项目 / 轮次" /><span class="grow" /><span class="small muted">{{ rows.length }} 个轮次</span>
     </div>
-    <TgTable :cols="cols" :rows="rows" row-key="key" :loading="loading" clickable empty="当前范围内还没有执行轮次" @row-click="open">
+    <TgTable :cols="cols" :rows="pageRows" row-key="key" :loading="loading" clickable empty="当前范围内还没有执行轮次" @row-click="open">
       <template #cell-plan="{ row }"><div style="font-weight:650">{{ row.plan.name }}</div><div class="sub">{{ row.plan.project }} · 负责人 {{ row.plan.owner || '—' }}</div></template>
       <template #cell-run="{ row }">{{ row.run.name }} <TgBadge :status="row.run.finished_at ? 'finished' : 'running'" :text="row.run.finished_at ? '已结束' : '进行中'" /><div class="sub">第 {{ row.round }} 轮 · {{ fmtTime(row.run.started_at) }}</div></template>
       <template #cell-exec="{ row }"><div class="row" style="flex-wrap:nowrap;gap:6px"><RunBar :summary="row.run.summary" :total="row.plan.items.length" mini /><span class="tiny">{{ row.run.summary?.executed || 0 }} / {{ row.plan.items.length }}</span></div></template>
@@ -64,6 +66,7 @@ async function download(x) { try { await api.download(`/api/v1/plans/${x.plan.pl
         </span>
       </template>
     </TgTable>
-    <div class="table-footer"><span>{{ data?.runs.length || 0 }} 个轮次 · 来自 {{ data?.plans || 0 }} 个计划 · POST /plans/{id}/runs/{rid}/report · GET …/report.md</span></div>
+    <TgPager v-model:page="page" v-model:size="size" :total="total" unit="个" auto />
+    <div class="table-footer" style="border-top:0;padding-top:0"><span>{{ data?.runs.length || 0 }} 个轮次 · 来自 {{ data?.plans || 0 }} 个计划 · POST /plans/{id}/runs/{rid}/report · GET …/report.md</span></div>
   </TgPanel>
 </template>

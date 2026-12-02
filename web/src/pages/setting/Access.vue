@@ -11,9 +11,9 @@ const form = reactive({ access_mode: 'member', totp_enabled: true, totp_required
 async function load() { try { cur.value = await api.get('/api/v1/auth/settings'); Object.assign(form, cur.value) } catch (e) { ui.error(e) } }
 onMounted(load)
 const MODES = [
-  ['open', '开放', '所有登录用户可见全部项目，一律视同项目管理员；删除仅系统管理员'],
-  ['line', '按产品线成员', '可见 = 成员项目 ∪ 所属产品线下全部项目；项目角色与产品线角色折算取高者；删除仅系统管理员'],
-  ['member', '按项目成员', '只见自己是成员的项目，角色按项目成员设置；删除按项目角色矩阵'],
+  ['open', '开放', '所有登录用户可见全部产品线与项目；能做什么仍按各自角色的功能权限'],
+  ['line', '按产品线成员', '可见 = 所在产品线下全部项目 ∪ 自己是成员的项目（平台级角色可见全部）；能做什么按各自角色的功能权限'],
+  ['member', '按项目成员', '与「按产品线成员」相同（保留此项只为兼容旧设置）'],
 ]
 /* 两步验证三态：关闭 / 自愿绑定 / 强制全员绑定（totp_enabled + totp_required） */
 const TOTP_MODES = [
@@ -35,10 +35,10 @@ async function save() {
 }
 /* 登录 IP 白名单：开启后只有名单内 IP（单个 / CIDR）能登录；开启状态下保存时操作人当前 IP 必须在名单里（后端校验） */
 const wl = reactive({ enabled: false, entries: [], client_ip: '' }), wlCur = ref(null), wlSaving = ref(false), wlNew = reactive({ ip: '', note: '' })
-async function loadWl() { if (!auth.isAdmin) return; try { wlCur.value = await api.get('/api/v1/auth/ip-whitelist'); Object.assign(wl, { enabled: wlCur.value.enabled, entries: wlCur.value.entries.map(e => ({ ...e })), client_ip: wlCur.value.client_ip }) } catch (e) { ui.error(e) } }
+async function loadWl() { if (!auth.has('sys.settings')) return; try { wlCur.value = await api.get('/api/v1/auth/ip-whitelist'); Object.assign(wl, { enabled: wlCur.value.enabled, entries: wlCur.value.entries.map(e => ({ ...e })), client_ip: wlCur.value.client_ip }) } catch (e) { ui.error(e) } }
 // 刷新或直接打开本页时，挂载那一刻用户信息还没取回来（isAdmin 还是 false），只在 onMounted 里取会直接跳过、名单一直是空的；
 // 改为跟着 isAdmin 走：一旦确认是管理员就取一次
-watch(() => auth.isAdmin, v => { if (v) loadWl() }, { immediate: true })
+watch(() => auth.has('sys.settings'), v => { if (v) loadWl() }, { immediate: true })
 const wlLoop = () => !wl.client_ip || wl.client_ip === '127.0.0.1' || wl.client_ip === '::1'
 const wlCovered = () => wl.entries.some(e => e.ip === wl.client_ip)
 const wlDirty = () => wlCur.value && JSON.stringify({ e: wl.enabled, l: wl.entries.map(e => [e.ip, e.note || '']) }) !== JSON.stringify({ e: wlCur.value.enabled, l: wlCur.value.entries.map(e => [e.ip, e.note || '']) })
@@ -63,27 +63,25 @@ async function saveWl() {
 const anyDirty = () => !!(dirty() || wlDirty())
 async function saveAll() { if (dirty()) await save(); if (wlDirty()) await saveWl() }
 onBeforeRouteLeave(async () => {
-  if (!auth.isAdmin || !auth.token || !anyDirty()) return true
+  if (!auth.has('sys.settings') || !auth.token || !anyDirty()) return true
   return await ui.confirm('有未保存的改动', `${wlDirty() ? '登录 IP 白名单' : ''}${wlDirty() && dirty() ? '、' : ''}${dirty() ? '可见范围 / 两步验证' : ''}的改动还没保存，离开后会丢失。`, { ok: '不保存，离开', danger: true })
 })
-const MATRIX = [['查看需求 / 任务 / 用例 / 计划', 1, 1, 1, 1], ['新建需求 / 发起设计 / 修改测试点与用例', 1, 1, 1, 0], ['审核测试点 / 用例', 1, 1, 0, 0], ['加入计划 / 分配 / 新建轮次', 1, 1, 0, 0], ['记录执行结果 / 归因 / 附件', 1, 1, 1, 0], ['导出用例', 1, 1, 1, 0], ['知识入库（项目 / 模块层）', 1, 1, 0, 0], ['项目成员 / 项目设置', 1, 0, 0, 0], ['删除（仅 member 模式按矩阵）', 1, 1, 0, 0]]
-const ADMIN_ONLY = ['安全设置写', '用户管理', '模型配置', '模板管理', '记忆增删改', '公共层知识入库 / 删除', '回溯沉淀', '学习规则', 'Prompt 版本', '评测集与评测运行', '推荐答案', '测试计划删除', '产品线删除', '项目删除', '遗留任务归属', 'AI 调用统计全量视角', '他人 AI 调用详情', '「未指定项目」遗留数据']
 </script>
 <template>
   <PageHeading title="访问控制" sub="系统角色 admin / member；项目角色四级动作矩阵；产品线角色折算；三种可见范围模式下的可见过滤与写校验；删除权限单独收口。后端必须鉴权，前端禁用按钮只做显隐。">
-    <template #actions><span v-if="auth.isAdmin && anyDirty()" class="tiny" style="color:var(--amber)">有未保存的改动</span><button v-if="auth.isAdmin" type="button" class="btn primary" :disabled="!anyDirty() || saving || wlSaving" @click="saveAll">{{ saving || wlSaving ? '保存中…' : '保存' }}</button></template>
+    <template #actions><span v-if="auth.has('sys.settings') && anyDirty()" class="tiny" style="color:var(--amber)">有未保存的改动</span><button v-if="auth.has('sys.settings')" type="button" class="btn primary" :disabled="!anyDirty() || saving || wlSaving" @click="saveAll">{{ saving || wlSaving ? '保存中…' : '保存' }}</button></template>
   </PageHeading>
   <div class="grid-2">
     <TgPanel title="数据可见范围" hint="GET / PUT /api/v1/auth/settings · 仅管理员可改">
       <div class="list">
-        <label v-for="[k, n, d] in MODES" :key="k" class="row" style="align-items:flex-start;cursor:pointer"><input v-model="form.access_mode" type="radio" :value="k" :disabled="!auth.isAdmin" style="margin-top:4px" /><span><b>{{ n }}</b> <span class="mono tiny muted">{{ k }}</span><TgBadge v-if="cur?.access_mode === k" color="green" text="当前" style="margin-left:6px" /><div class="tiny muted">{{ d }}</div></span></label>
+        <label v-for="[k, n, d] in MODES" :key="k" class="row" style="align-items:flex-start;cursor:pointer"><input v-model="form.access_mode" type="radio" :value="k" :disabled="!auth.has('sys.settings')" style="margin-top:4px" /><span><b>{{ n }}</b> <span class="mono tiny muted">{{ k }}</span><TgBadge v-if="cur?.access_mode === k" color="green" text="当前" style="margin-left:6px" /><div class="tiny muted">{{ d }}</div></span></label>
       </div>
       <div class="attention" style="margin-top:10px"><TgIcon name="alert" :size="14" /> 删除权限收口（_require_delete）：开放 / 按产品线模式下，需求、测试点、用例、计划、版本、模块、项目层知识、依赖边等的删除仅系统管理员；仅在按项目成员模式下沿用项目角色矩阵。「未指定项目」的遗留数据非管理员一律不可见。</div>
     </TgPanel>
     <div>
       <TgPanel title="两步验证" hint="TOTP · SHA1 / 30 秒 / 6 位；用户在个人资料抽屉绑定 / 解绑">
         <div class="list">
-          <label v-for="[k, n, d] in TOTP_MODES" :key="k" class="row" style="align-items:flex-start;cursor:pointer"><input v-model="totpMode" type="radio" :value="k" :disabled="!auth.isAdmin" style="margin-top:4px" /><span><b>{{ n }}</b><TgBadge v-if="cur && totpModeOf(cur) === k" color="green" text="当前" style="margin-left:6px" /><div class="tiny muted">{{ d }}</div></span></label>
+          <label v-for="[k, n, d] in TOTP_MODES" :key="k" class="row" style="align-items:flex-start;cursor:pointer"><input v-model="totpMode" type="radio" :value="k" :disabled="!auth.has('sys.settings')" style="margin-top:4px" /><span><b>{{ n }}</b><TgBadge v-if="cur && totpModeOf(cur) === k" color="green" text="当前" style="margin-left:6px" /><div class="tiny muted">{{ d }}</div></span></label>
         </div>
         <div class="list" style="margin-top:10px">
           <div><b>登录保护</b><div class="tiny muted">口令 PBKDF2；同用户名 + IP 连续失败锁定；初始管理员随机口令只打印一次并强制改密</div></div>
@@ -91,10 +89,9 @@ const ADMIN_ONLY = ['安全设置写', '用户管理', '模型配置', '模板�
           <div><b>管理员解绑</b><div class="tiny muted">用户与安全页行内「解绑两步验证」，用于手机丢失后重新绑定；强制模式下被解绑的人下次操作起须重新绑定</div></div>
         </div>
       </TgPanel>
-      <TgPanel class="mt" title="仅系统管理员"><div class="pill-row"><span v-for="x in ADMIN_ONLY" :key="x" class="tag">{{ x }}</span></div></TgPanel>
     </div>
   </div>
-  <TgPanel v-if="auth.isAdmin" class="mt" title="登录 IP 白名单" hint="GET / PUT /api/v1/auth/ip-whitelist · 开启后只有名单内 IP 能登录，其余在校验密码前即拒绝并记入安全日志（动作「登录被拒（IP 未加白）」，带 IP）">
+  <TgPanel v-if="auth.has('sys.settings')" class="mt" title="登录 IP 白名单" hint="GET / PUT /api/v1/auth/ip-whitelist · 开启后只有名单内 IP 能登录，其余在校验密码前即拒绝并记入安全日志（动作「登录被拒（IP 未加白）」，带 IP）">
     <template #actions><button type="button" class="btn primary" :disabled="!wlDirty() || wlSaving" @click="saveWl">{{ wlSaving ? '保存中…' : '保存' }}</button></template>
     <div class="row" style="flex-wrap:wrap;gap:12px;align-items:center">
       <label class="row" style="cursor:pointer"><input v-model="wl.enabled" type="checkbox" /> <b>{{ wl.enabled ? '已开启' : '已关闭' }}</b></label>
@@ -118,11 +115,7 @@ const ADMIN_ONLY = ['安全设置写', '用户管理', '模型配置', '模板�
       <button type="button" class="btn" @click="wlAdd()">＋ 添加</button>
     </div>
   </TgPanel>
-  <TgPanel class="mt" title="项目角色动作矩阵" hint="can(project, action) 控制按钮显隐；_require_* 在接口里校验（app/permissions.py）">
-    <div class="table-wrap"><table class="table matrix dense">
-      <thead><tr><th>动作</th><th>项目管理员</th><th>测试负责人</th><th>测试人员</th><th>只读人员</th></tr></thead>
-      <tbody><tr v-for="r in MATRIX" :key="r[0]"><td>{{ r[0] }}</td><td v-for="(x, i) in r.slice(1)" :key="i"><span v-if="x" class="ok">✓</span><span v-else class="no">—</span></td></tr></tbody>
-    </table></div>
-    <div class="tiny muted" style="margin-top:8px">产品线角色折算：产品线负责人 → 项目管理员，产品线成员 → 测试人员；按产品线模式下与直接项目角色取高者（viewer &lt; tester &lt; test_lead &lt; project_admin）。</div>
+  <TgPanel class="mt" title="功能权限" hint="能做什么由角色决定，与上面的数据可见范围无关">
+    <div class="row" style="justify-content:space-between"><span class="muted">每个用户一个角色；角色分平台级 / 产品线级 / 项目级 / 普通级，可新建并逐项勾选功能权限。</span><router-link v-if="auth.has('sys.roles')" class="btn" :to="{ name: 'roles' }">角色权限 ›</router-link></div>
   </TgPanel>
 </template>

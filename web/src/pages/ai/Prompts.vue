@@ -5,12 +5,16 @@ import { useRoute, useRouter } from 'vue-router'
 import { api } from '@/api/client'
 import { useLoad } from '@/utils/useLoad'
 import { fmtTime } from '@/utils/format'
-import { PageHeading, TgPanel, TgTable, TgBadge, TgSeg, TgIcon } from '@/components/ui'
+import { PageHeading, TgPanel, TgTable, TgBadge, TgSeg, TgIcon, TgPager } from '@/components/ui'
+import { PAGE_SIZES } from '@/utils/usePager'
 
 const route = useRoute(), router = useRouter()
 const kind = ref(route.query.kind || ''), state = ref(route.query.state || ''), keyword = ref(route.query.keyword || ''), kw = ref(keyword.value)
-watch([kind, state, keyword], () => router.replace({ query: { kind: kind.value || undefined, state: state.value || undefined, keyword: keyword.value || undefined } }))
-const { data, loading, error, reload } = useLoad(() => api.get('/api/v1/ai/prompts', { kind: kind.value || undefined, state: state.value || undefined, keyword: keyword.value || undefined, page_size: 0 }), { deps: [kind, state, keyword] })
+/* 服务端分页：page / page_size 进 URL，筛选变化回第 1 页 */
+const page = ref(Math.max(1, +route.query.page || 1)), size = ref(PAGE_SIZES.includes(+route.query.size) ? +route.query.size : 20)
+watch([kind, state, keyword], () => { page.value = 1 })
+watch([kind, state, keyword, page, size], () => router.replace({ query: { kind: kind.value || undefined, state: state.value || undefined, keyword: keyword.value || undefined, page: page.value > 1 ? String(page.value) : undefined, size: size.value !== 20 ? String(size.value) : undefined } }))
+const { data, loading, error, reload } = useLoad(() => api.get('/api/v1/ai/prompts', { kind: kind.value || undefined, state: state.value || undefined, keyword: keyword.value || undefined, page: page.value, page_size: size.value }), { deps: [kind, state, keyword, page, size] })
 const rows = computed(() => data.value?.prompts || [])
 const kc = computed(() => data.value?.kind_counts || {}), sc = computed(() => data.value?.state_counts || {})
 const KIND = { system: 'system', user: 'user', block: '注入块', shared: '共享片段' }
@@ -37,6 +41,7 @@ const cols = [{ key: 'key', title: 'Key', w: '200px' }, { key: 'name', title: '�
       <template #cell-state="{ row }"><TgBadge v-if="row.customized" color="purple" text="已定制" /><TgBadge v-else color="gray" text="内置默认" /><TgBadge v-if="row.drafts" color="orange" :text="`草稿 ${row.drafts}`" style="margin-left:4px" /></template>
       <template #cell-updated_at="{ row }">{{ fmtTime(row.updated_at) }}</template>
     </TgTable>
-    <div class="table-footer"><span>行点击进详情：版本链、各版本内容、共享片段展开后的全文（【共享:名称】）、版本对比</span></div>
+    <TgPager v-model:page="page" v-model:size="size" :total="data?.total || 0" unit="个" />
+    <div class="table-footer" style="border-top:0;padding-top:0"><span>行点击进详情：版本链、各版本内容、共享片段展开后的全文（【共享:名称】）、版本对比</span></div>
   </TgPanel>
 </template>

@@ -1,6 +1,6 @@
 # 天工 Docker 部署：mysql + app + nginx
 # 使用：cp .env.example .env 并填写；docker compose up -d --build
-# 说明见 docs/Docker部署文档.md
+# 说明见 docs/部署文档.md
 name: tiangong
 
 services:

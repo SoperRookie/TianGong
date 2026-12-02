@@ -1,4 +1,4 @@
-"""验收周：完整需求第 23 章「核心业务规则」25 条逐条验收（可执行验收清单，与 docs/验收清单_V1.0.md 对应）。
+"""验收周：完整需求第 23 章「核心业务规则」25 条逐条验收（可执行验收清单，与 docs/排期与验收.md 对应）。
 
 每个测试对应一条规则，命名 test_R{序号}_规则摘要；全部走 HTTP 接口（LLM 用桩），与线上行为一致。
 """
@@ -51,6 +51,8 @@ async def _project(client, name, members: dict | None = None, headers=None) -> N
         resp = await client.put(f"/api/v1/projects/{name}/members", headers=headers,
                                 json={"username": username, "role": role})
         assert resp.status_code == 200, resp.text
+        if headers:   # 能做什么看用户的全局角色（成员只决定可见范围）
+            app.state.auth.set_role(username, {"test_lead": "member"}.get(role, role))
 
 
 async def _ai_task(client, *cases, project="P", headers=None) -> str:
@@ -101,15 +103,18 @@ async def test_R01_所有业务数据必须绑定项目(client, auth_on):
     assert [t["task_id"] for t in listed] == [tid] and listed[0]["project"] == "A"
 
 
-async def test_R02_同一用户在不同项目可拥有不同角色(client, auth_on):
+async def test_R02_角色全局生效_成员只决定可见项目(client, auth_on):
     admin = await _login(client)
     lead = await _user(client, admin, "lead")
     await _project(client, "A", {"lead": "test_lead"}, headers=admin)
-    await _project(client, "B", {"lead": "viewer"}, headers=admin)
+    await _project(client, "B", headers=admin)
+    await client.put("/api/v1/projects/B/members", headers=admin, json={"username": "lead"})
     mine = (await client.get("/api/v1/projects", headers=lead)).json()["projects"]
-    assert {p["project"]: p["my_role"] for p in mine} == {"A": "test_lead", "B": "viewer"}
-    # A 可写、B 只读
+    assert {p["project"]: p["my_role"] for p in mine} == {"A": "member", "B": "member"}
     assert (await client.post("/api/v1/projects/A/manual-task", headers=lead, json={"title": "手工"})).status_code == 200
+    # 角色改成只读：两个项目都只能看
+    app.state.auth.set_role("lead", "viewer")
+    assert (await client.post("/api/v1/projects/A/manual-task", headers=lead, json={"title": "手工"})).status_code == 403
     assert (await client.post("/api/v1/projects/B/manual-task", headers=lead, json={"title": "手工"})).status_code == 403
     assert (await client.get("/api/v1/tasks", headers=lead, params={"project": "B"})).status_code == 200
 

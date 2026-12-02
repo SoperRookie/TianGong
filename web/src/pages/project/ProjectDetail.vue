@@ -59,7 +59,7 @@ const more = computed(() => {
   }
   if (auth.can(name.value, 'case.edit') && r.status !== 'archived') items.push({ label: '＋ 人工用例集', action: manualTask })
   items.push({ label: '项目报表 ↗', action: () => go('report') })
-  if (auth.isAdmin) items.push({ divider: true }, { label: '删除项目…', danger: true, action: () => { delDlg.value = true } })
+  if (auth.has('project.delete')) items.push({ divider: true }, { label: '删除项目…', danger: true, action: () => { delDlg.value = true } })
   return items
 })
 </script>
@@ -91,7 +91,7 @@ const more = computed(() => {
   <ProfileTab v-else-if="sub === 'profile'" :project="name" @changed="refresh" @tab="sub = $event" />
   <DependenciesTab v-else-if="sub === 'dependencies'" :project="name" />
   <CoverageTab v-else-if="sub === 'coverage'" :project="name" />
-  <KnowledgeTab v-else-if="sub === 'knowledge'" :project="name" :can-run="auth.isAdmin || isProjectAdmin(name)" :knowledge-auto="row.knowledge_auto !== false" @tab="sub = $event" />
+  <KnowledgeTab v-else-if="sub === 'knowledge'" :project="name" :can-run="isProjectAdmin(name)" :knowledge-auto="row.knowledge_auto !== false" @tab="sub = $event" />
   <SettingsTab v-else-if="sub === 'settings'" :project="name" :row="row" @changed="refresh" @renamed="onRenamed" />
   <ProjectDialog v-model="editDlg" :project="row" @saved="n => n !== name ? onRenamed(n) : refresh()" />
   <ProjectDeleteDialog v-model="delDlg" :project="name" @deleted="router.replace({ name: 'projects' })" />

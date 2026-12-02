@@ -84,7 +84,7 @@ const menu = computed(() => {
   }
   if (tv.status === 'failed' && tv.resume?.resumable && auth.can(project.value, 'point.ai')) items.push({ label: resumeLabel(tv), action: retry })
   if (tv.status === 'completed' && tv.resume?.mode === 'fill' && auth.can(project.value, 'point.ai')) items.push({ label: '补全失败模块', action: retry })
-  if (!running.value && auth.isAdmin) items.push({ divider: true }, { label: '删除任务', danger: true, action: remove })
+  if (!running.value && auth.has('data.delete')) items.push({ divider: true }, { label: '删除任务', danger: true, action: remove })
   return items
 })
 </script>
