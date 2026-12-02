@@ -39,6 +39,7 @@ async def test_工作台_搜索_覆盖视图(client, auth_on):
     await client.post("/api/v1/projects", headers=admin, json={"name": "B"})
     await client.put("/api/v1/projects/A/members", headers=admin, json={"username": "lead", "role": "test_lead"})
     await client.put("/api/v1/projects/A/members", headers=admin, json={"username": "t1", "role": "tester"})
+    app.state.auth.set_role("t1", "tester")   # 能做什么看全局角色
     await client.put("/api/v1/projects/B/members", headers=admin, json={"username": "outsider", "role": "test_lead"})
     lead, t1, outsider = await _login(client, "lead"), await _login(client, "t1"), await _login(client, "outsider")
 
@@ -63,7 +64,7 @@ async def test_工作台_搜索_覆盖视图(client, auth_on):
 
     # 负责人工作台：待评审（拆解待确认的测试点）、待确认需求、我的项目
     wb = (await client.get("/api/v1/workbench", headers=lead)).json()
-    assert [p["project"] for p in wb["projects"]] == ["A"] and wb["projects"][0]["role_label"] == "测试负责人"
+    assert [p["project"] for p in wb["projects"]] == ["A"] and wb["projects"][0]["role_label"] == "普通成员"
     assert wb["pending_review"]["count"] == 1 and wb["pending_review"]["items"][0]["task_id"] == t_wait and wb["pending_review"]["items"][0]["kind"] == "point"
     assert wb["pending_requirements"]["count"] == 1 and wb["pending_requirements"]["items"][0]["open_questions"] == 1
     assert wb["to_execute"]["count"] == 0 and any(o["action"] == "任务分配" for o in wb["recent_ops"])

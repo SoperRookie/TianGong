@@ -45,6 +45,8 @@ async def _project(client, admin, name, members: dict | None = None, **kw) -> No
         resp = await client.put(f"/api/v1/projects/{name}/members", headers=admin,
                                 json={"username": username, "role": role})
         assert resp.status_code == 200, resp.text
+        # 能做什么看用户的全局角色（成员只决定可见范围）：按旧的项目角色给一个对应的全局角色
+        app.state.auth.set_role(username, {"test_lead": "member"}.get(role, role))
 
 
 async def _task(client, headers, project, approve=True) -> str:
@@ -142,26 +144,25 @@ async def test_成员管理与项目角色(client, auth_on):
     tester = await _user(client, admin, "tester1")
     await _project(client, admin, "商城", {"lead": "test_lead"})
 
-    # 负责人（测试负责人角色）不能管成员；项目管理员可以
+    # 普通成员角色不能管成员；系统管理员可以
     assert (await client.put("/api/v1/projects/商城/members", headers=lead,
                              json={"username": "tester1", "role": "tester"})).status_code == 403
     await client.put("/api/v1/projects/商城/members", headers=admin,
                      json={"username": "tester1", "role": "tester"})
     assert (await client.put("/api/v1/projects/商城/members", headers=admin,
                              json={"username": "ghost", "role": "tester"})).status_code == 400
-    assert (await client.put("/api/v1/projects/商城/members", headers=admin,
-                             json={"username": "tester1", "role": "boss"})).status_code == 400
+    app.state.auth.set_role("tester1", "tester")
     members = (await client.get("/api/v1/projects/商城/members", headers=tester)).json()["members"]
     assert {m["username"]: m["role"] for m in members} == \
-        {"admin": "project_admin", "lead": "test_lead", "tester1": "tester"}
-    # 至少保留一名项目管理员
-    assert (await client.delete("/api/v1/projects/商城/members/admin", headers=admin)).status_code == 400
+        {"admin": "admin", "lead": "member", "tester1": "tester"}   # 成员列表显示的是各自的全局角色
     me = (await client.get("/api/v1/auth/me", headers=tester)).json()
     assert me["projects"] == [{"project": "商城", "role": "tester", "status": "active"}]
-    # 同一用户在不同项目可拥有不同角色
-    await _project(client, admin, "后台", {"tester1": "project_admin"})
+    # 角色是全局的：加入另一个项目后角色不变
+    await client.post("/api/v1/projects", headers=admin, json={"name": "后台"})
+    await client.put("/api/v1/projects/后台/members", headers=admin, json={"username": "tester1"})
     me = (await client.get("/api/v1/auth/me", headers=tester)).json()
-    assert {p["project"]: p["role"] for p in me["projects"]} == {"商城": "tester", "后台": "project_admin"}
+    assert {p["project"]: p["role"] for p in me["projects"]} == {"商城": "tester", "后台": "tester"}
+    assert me["role_name"] == "测试人员" and me["role_level"] == "normal" and "case.edit" in me["permissions"] and "plan.manage" not in me["permissions"]
     # 删除用户清理成员关系
     await client.delete("/api/v1/auth/users/tester1", headers=admin)
     members = (await client.get("/api/v1/projects/商城/members", headers=admin)).json()["members"]

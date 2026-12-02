@@ -2,7 +2,8 @@
 /* 疑似重复对（测试点 kind=points / 用例 kind=cases）：左列表右详情，忽略 / 重开 / 删除其中一条（删除走审核接口，由父页执行），测试点支持批量忽略 / 重开。 */
 import { ref, computed, watch } from 'vue'
 import { fmtTime } from '@/utils/format'
-import { TgSeg, TgEmpty, TgBadge } from '@/components/ui'
+import { TgSeg, TgEmpty, TgBadge, TgPager } from '@/components/ui'
+import { usePager } from '@/utils/usePager'
 const props = defineProps({
   pairs: { type: Array, default: () => [] }, kind: { type: String, default: 'points' }, tid: { type: String, required: true },
   cases: { type: Array, default: () => [] },   // kind=cases 时用于展示两条用例全文
@@ -12,8 +13,19 @@ const emit = defineEmits(['act', 'batch', 'delete', 'recheck', 'select'])
 const filter = ref('open'), checked = ref(new Set()), note = ref('')
 const STATUS = { open: ['待处置', 'orange'], ignored: ['已忽略', 'gray'], resolved: ['已处置', 'green'] }
 const shown = computed(() => props.pairs.filter(p => filter.value === 'all' || p.status === filter.value))
-const cur = computed(() => props.pairs.find(p => p.key === props.sel) || shown.value[0] || null)
-watch(shown, list => { if (list.length && !list.some(p => p.key === props.sel)) emit('select', list[0].key) }, { immediate: true })
+/* 列表分页：选中项不在当前页时翻到它那页；翻页选中新页第一条 */
+const { page, size, total, rows: pageRows, locate } = usePager(shown, { resetOn: [filter] })
+const cur = computed(() => props.pairs.find(p => p.key === props.sel) || pageRows.value[0] || null)
+let paging = false   // 用户点了翻页：select 已发给父页，props.sel 更新前不要把页翻回去
+const onPage = () => pageRows.value.some(p => p.key === props.sel), inShown = () => shown.value.some(p => p.key === props.sel)
+watch(pageRows, list => {
+  if (!list.length) return
+  if (onPage()) { paging = false; return }
+  if (paging) return
+  if (inShown()) locate(p => p.key === props.sel); else emit('select', list[0].key)
+}, { immediate: true })
+watch(() => props.sel, () => { paging = false; if (props.sel && !onPage() && inShown()) locate(p => p.key === props.sel) })
+function goPage(p) { paging = true; page.value = p; const first = pageRows.value[0]; if (first) emit('select', first.key) }
 const openCount = computed(() => props.pairs.filter(p => p.status === 'open').length)
 const caseOf = id => props.cases.find(c => c.case_id === id)
 function toggle(k) { const s = new Set(checked.value); s.has(k) ? s.delete(k) : s.add(k); checked.value = s }
@@ -35,7 +47,7 @@ const vColor = v => v === '同文不同对象' ? 'gray' : v === '重复' ? 'red'
         </div>
       </div>
       <div class="list-scroll">
-        <div v-for="p in shown" :key="p.key" class="item dp-item" :class="{ sel: cur && cur.key === p.key }" @click="emit('select', p.key)">
+        <div v-for="p in pageRows" :key="p.key" class="item dp-item" :class="{ sel: cur && cur.key === p.key }" @click="emit('select', p.key)">
           <input v-if="kind === 'points'" type="checkbox" :checked="checked.has(p.key)" @click.stop @change="toggle(p.key)" />
           <span class="st" :class="{ ok: p.status !== 'open' }"></span>
           <div class="dp-txt">
@@ -46,6 +58,7 @@ const vColor = v => v === '同文不同对象' ? 'gray' : v === '重复' ? 'red'
         </div>
         <TgEmpty v-if="!shown.length" title="没有疑似重复对" :hint="pairs.length ? '切到「全部」查看已处置的' : '点「重新检查」做文字初筛 + 模型语义复判'" />
       </div>
+      <TgPager compact auto :page="page" :size="size" :total="total" unit="组" @update:page="goPage" @update:size="v => { size = v; goPage(1) }" />
     </div>
     <div class="panel panel-pad detail-pane">
       <template v-if="cur">

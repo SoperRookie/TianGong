@@ -254,6 +254,17 @@ class AuthStore:
             out[key] = value
         return out
 
+    role_exists = None   # 由启动流程注入（角色表的 exists）；未注入时只认内置的 admin / member
+
+    def _role_ok(self, role: str) -> bool:
+        return bool(self.role_exists(role)) if self.role_exists else role in ROLES
+
+    def set_role(self, username: str, role: str) -> None:
+        """迁移用：直接改角色，不动会话。"""
+        if username in self._users and self._users[username]["role"] != role:
+            self._users[username]["role"] = role
+            self._persist()
+
     def add_user(
         self, username: str, password: str, role: str = "member",
         name: str = "", email: str = "", phone: str = "",
@@ -265,8 +276,8 @@ class AuthStore:
             raise AuthError("用户名只能含字母、数字、中文、下划线、点、@ 和连字符，且不超过 64 位")
         if username in self._users:
             raise AuthError(f"用户已存在: {username}")
-        if role not in ROLES:
-            raise AuthError(f"未知角色: {role}（可用 {'/'.join(ROLES)}）")
+        if not self._role_ok(role):
+            raise AuthError(f"未知角色: {role}")
         if len(password) < 6:
             raise AuthError("密码长度至少 6 位")
         salt = secrets.token_hex(16)
@@ -326,8 +337,8 @@ class AuthStore:
             for key in ("totp_secret", "totp_enabled", "totp_last_counter", "totp_pending"):
                 user.pop(key, None)
         if role and role != user["role"]:
-            if role not in ROLES:
-                raise AuthError(f"未知角色: {role}（可用 {'/'.join(ROLES)}）")
+            if not self._role_ok(role):
+                raise AuthError(f"未知角色: {role}")
             if user["role"] == "admin" and self._active_admins(exclude=username) == 0:
                 raise AuthError("不能降级最后一个可用管理员")
             user["role"] = role

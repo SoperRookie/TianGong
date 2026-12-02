@@ -104,7 +104,7 @@ async def test_测试点按模块名归端_按端单独确认生成_其余端随
     assert set(by_term) == {"game_admin", "merchant_admin", "h5"} and len(by_term["game_admin"]) == 2
     assert [x["key"] for x in t["point_terminals"]] == ["h5", "game_admin", "merchant_admin"]   # 按端清单顺序
     assert {x["key"]: x["total"] for x in t["point_terminals"]} == {"h5": 1, "game_admin": 2, "merchant_admin": 1}
-    assert [x["key"] for x in t["terminals"]][:3] == ["h5", "game_admin", "merchant_admin"]
+    assert [x["key"] for x in t["terminals"]][:5] == ["pc_h5", "pc", "h5", "game_admin", "merchant_admin"]
     # 商户后台与游戏后台的点都审完，H5 还没审
     items = [{"tp_id": tp, "action": "approve"} for tp in by_term["merchant_admin"] + by_term["game_admin"]]
     assert (await client.post(f"/api/v1/tasks/{task_id}/points/review", json={"items": items})).status_code == 200
@@ -144,7 +144,7 @@ async def test_测试点按模块名归端_按端单独确认生成_其余端随
     r = await client.get(f"/api/v1/tasks/{task_id}/files/xmind", params={"terminal": "game_admin"})
     assert r.status_code == 200 and len(r.content) > 100
     assert (await client.get(f"/api/v1/tasks/{task_id}/files/xlsx", params={"terminal": "h5"})).status_code == 404
-    assert (await client.get(f"/api/v1/tasks/{task_id}/files/xlsx", params={"terminal": "pc"})).status_code == 400
+    assert (await client.get(f"/api/v1/tasks/{task_id}/files/xlsx", params={"terminal": "nope"})).status_code == 400
     # 按端导出测试点：xlsx 有「端」列，只含该端；xmind 也可按端
     r = await client.get(f"/api/v1/tasks/{task_id}/points/export", params={"terminal": "h5"})
     assert r.status_code == 200 and "测试点-H5.xlsx" in unquote(r.headers.get("content-disposition", ""))
@@ -159,7 +159,7 @@ async def test_测试点按模块名归端_按端单独确认生成_其余端随
     assert r.status_code == 200, r.text
     t = (await client.get(f"/api/v1/tasks/{task_id}")).json()
     assert {p["tp_id"]: p.get("terminal") for m in t["analysis"]["test_points"] for p in m["points"]}[h5] == "merchant_admin"
-    r = await client.post(f"/api/v1/tasks/{task_id}/points/review", json={"items": [{"tp_id": h5, "action": "modify", "point": "x", "terminal": "pc", "base_version": 2}]})
+    r = await client.post(f"/api/v1/tasks/{task_id}/points/review", json={"items": [{"tp_id": h5, "action": "modify", "point": "x", "terminal": "nope", "base_version": 2}]})
     assert r.status_code == 400
 
 
@@ -263,7 +263,7 @@ async def test_提取完成后三端汇总_模型判定与关键词兜底_人工
     assert [t["key"] for t in s["terminals"]] == ["h5", "game_admin", "merchant_admin", "common"]
     merchant = next(t for t in s["terminals"] if t["key"] == "merchant_admin")
     assert [x["key"] for x in merchant["sections"]] == ["连赢活动统计", "商户管理后台"] and merchant["items"] == 2
-    assert s["total"]["items"] == 6 and [o["key"] for o in ex["terminal_options"]] == ["h5", "game_admin", "merchant_admin", "common", "other"]
+    assert s["total"]["items"] == 6 and [o["key"] for o in ex["terminal_options"]] == ["pc_h5", "pc", "h5", "game_admin", "merchant_admin", "common", "other"]
     # 人工把「连赢活动统计」改到游戏后台；不存在的章节 404、无效端 400
     r = await client.post(f"/api/v1/requirements/{rid}/extraction/terminals", json={"section": "连赢活动统计", "terminal": "game_admin"})
     assert r.status_code == 200, r.text
@@ -318,7 +318,7 @@ def test_端名解析_清单里的对回key_其余按文档叫法_名称即key()
     assert is_custom("荷官端") and not is_custom("h5") and not is_custom("other") and label_of("荷官端") == "荷官端"
     assert order_keys(["other", "荷官端", "h5", "现场大屏", "common", "merchant_admin", "荷官端"]) == \
         ["h5", "merchant_admin", "荷官端", "现场大屏", "common", "other"]   # 清单业务端 → 文档自有的端（出现先后）→ 通用 / 其他
-    assert [o["key"] for o in terminal_options(["荷官端"], with_e2e=False)] == ["h5", "game_admin", "merchant_admin", "荷官端", "common", "other"]
+    assert [o["key"] for o in terminal_options(["荷官端"], with_e2e=False)] == ["pc_h5", "pc", "h5", "game_admin", "merchant_admin", "荷官端", "common", "other"]
 
 
 async def test_提取时从文档识别端_清单没有的新建_说明入库_新建端有上限():
@@ -353,7 +353,7 @@ async def test_文档自有的端_按端汇总_人工新建端_重新识别保�
         ("game_admin", "游戏后台管理", False), ("荷官端", "荷官端", True), ("现场大屏", "现场大屏", True), ("common", "通用", False), ("other", "其他", False)]
     dealer = s["terminals"][1]
     assert dealer["pages"] == 2 and dealer["items"] == 3 and [p["title"] for p in dealer["sections"][0]["pages"]] == ["预洗牌", "启用牌盒"]
-    assert [o["key"] for o in ex["terminal_options"]] == ["h5", "game_admin", "merchant_admin", "荷官端", "现场大屏", "common", "other"]
+    assert [o["key"] for o in ex["terminal_options"]] == ["pc_h5", "pc", "h5", "game_admin", "merchant_admin", "荷官端", "现场大屏", "common", "other"]
     assert ex["terminal_notes"]["荷官端"].startswith("荷官") and ex["section_terminals"]["权限表"] == "other"
     # 人工给「权限表」新建一个端（写名称即可）；写清单里端的名称对回 key；太长 / 端到端 400
     url = f"/api/v1/requirements/{rid}/extraction/terminals"
@@ -389,7 +389,7 @@ async def test_文档自有的端_按端汇总_人工新建端_重新识别保�
     pts = {p["tp_id"]: p["terminal"] for m in t["analysis"]["test_points"] for p in m["points"]}
     assert sorted(pts.values()) == ["game_admin", "主管端", "牌桌终端", "牌桌终端"]
     assert [x["key"] for x in t["point_terminals"]] == ["game_admin", "牌桌终端", "主管端"]
-    assert [(x["key"], x["label"]) for x in t["terminals"]] == [("h5", "H5"), ("game_admin", "游戏后台管理"), ("merchant_admin", "商户后台"),
+    assert [(x["key"], x["label"]) for x in t["terminals"]] == [("pc_h5", "PC/H5 通用"), ("pc", "PC"), ("h5", "H5"), ("game_admin", "游戏后台管理"), ("merchant_admin", "商户后台"),
                                                                ("牌桌终端", "牌桌终端"), ("主管端", "主管端"), ("common", "通用"), ("e2e", "端到端"), ("other", "其他")]
     # 按文档自有的端单独生成：任务里没有的端 400
     dealer_tps = [tp for tp, term in pts.items() if term == "牌桌终端"]
@@ -433,3 +433,108 @@ async def test_端到端场景_认文档自有的端_模型另起的端名不认
     assert len(r["additions"]) == 1 and r["additions"][0]["terminal"] == "e2e"
     user = llm.calls[0]["messages"][1]["content"]
     assert "- 荷官端\n" in user and "- game_admin：游戏后台管理" in user and "荷官端（荷官端）：荷官操作台" in user
+
+
+# ---- PC 与 H5 大体相同：通用一份，各端特有的单独一份 ----
+
+
+def test_PC与H5_章节名归端():
+    from app.terminals import classify_name, end_mentions, label_of
+
+    assert classify_name("PC端-登录页") == "pc" and classify_name("Web 端 / 个人中心") == "pc"
+    assert classify_name("H5-活动入口") == "h5" and classify_name("移动端首页") == "h5"
+    assert classify_name("PC/H5-登录") == "pc_h5" and classify_name("前台（PC、H5）") == "pc_h5" and classify_name("PC 与 H5 通用规则") == "pc_h5"
+    assert classify_name("活动运营后台-PCB 配置") == "game_admin"          # 英文词里夹着 pc 不算
+    assert end_mentions("PC 端列表每页 20 条") == {"pc"} and end_mentions("H5 下拉加载，PC 翻页") == {"pc", "h5"} and end_mentions("金额必填") == set()
+    assert label_of("pc_h5") == "PC/H5 通用" and label_of("pc") == "PC"
+
+
+def _pt(tp, text, dim="输入校验", **kw):
+    return {"tp_id": tp, "point": text, "dimension": dim, "status": "pending", "locked": False, "source": "ai", **kw}
+
+
+def test_PC与H5各写一遍_相同的合并为通用_不同的留在各端_幂等_审过的不动():
+    from app.terminals import fill_point_terminals, share_client_points
+
+    analysis = {"terminal_rules": {"sections": {"PC端": "pc", "H5端": "h5", "运营后台": "game_admin"}, "titles": []}, "test_points": [
+        {"module": "PC端-登录页-账号登录", "points": [
+            _pt("TP001", "账号必填，空值点击登录提示「请输入账号」", ref="PC 登录 › 账号"),
+            _pt("TP002", "密码连续输错 5 次，账号锁定 30 分钟", dim="异常"),
+            _pt("TP003", "PC 端按回车键等同点击登录按钮", dim="交互")]},
+        {"module": "H5端-登录页-账号登录", "points": [
+            _pt("TP004", "账号必填，空值点击登录时提示「请输入账号」", ref="H5 登录 › 账号"),
+            _pt("TP005", "密码连续输错5次，账号锁定30分钟", dim="异常"),
+            _pt("TP006", "H5 端支持指纹快捷登录，未开启指纹时入口置灰", dim="交互")]},
+        {"module": "运营后台-会员列表", "points": [_pt("TP007", "账号必填，空值点击登录提示「请输入账号」")]},
+    ]}
+    fill_point_terminals(analysis)
+    r = share_client_points(analysis)
+    assert r == {"merged": 2, "pc_only": 0, "h5_only": 0}
+    pts = {p["tp_id"]: p for e in analysis["test_points"] for p in e["points"]}
+    assert set(pts) == {"TP001", "TP002", "TP003", "TP006", "TP007"}                      # H5 那两条相同的并掉了
+    assert pts["TP001"]["terminal"] == "pc_h5" and pts["TP002"]["terminal"] == "pc_h5"   # 相同 → 通用，只有一份
+    assert pts["TP003"]["terminal"] == "pc" and pts["TP006"]["terminal"] == "h5"         # 各端特有的留在各端
+    assert pts["TP007"]["terminal"] == "game_admin"                                      # 后台的同文案不参与
+    m = pts["TP001"]["merged_from"][0]
+    assert m["terminal"] == "h5" and m["tp_id"] == "TP004" and m["module"] == "H5端-登录页-账号登录" and m["ref"] == "H5 登录 › 账号"
+    assert analysis["shared_terminals"]["merged"] == 2 and "TP006" in analysis["shared_terminals"]["checked"]
+    # 幂等：再跑一次什么都不变
+    assert share_client_points(analysis) == {}
+    # 后来新增的点（查漏补的）：只和它配，已审过的不动
+    pts["TP003"]["status"] = "approved"
+    analysis["test_points"][1]["points"].append(_pt("TP008", "H5 端按回车键等同点击登录按钮", dim="交互", terminal="h5"))
+    analysis["test_points"][1]["points"].append(_pt("TP009", "验证码 60 秒内不可重复获取", dim="异常", terminal="h5"))
+    analysis["test_points"][0]["points"].append(_pt("TP010", "验证码60秒内不可重复获取", dim="异常", terminal="pc"))
+    assert share_client_points(analysis) == {"merged": 1, "pc_only": 0, "h5_only": 0}
+    pts = {p["tp_id"]: p for e in analysis["test_points"] for p in e["points"]}
+    assert pts["TP003"]["terminal"] == "pc" and pts["TP008"]["terminal"] == "h5"          # TP003 已审核通过，不被合并
+    assert pts["TP010"]["terminal"] == "pc_h5" and "TP009" not in pts
+
+
+def test_PC与H5只写一遍_章节归通用_只点名一个端的归该端特有():
+    from app.terminals import fill_point_terminals, point_terminal_stats, share_client_points
+
+    analysis = {"terminal_rules": {"sections": {"前台（PC/H5）": "pc_h5"}, "titles": []}, "test_points": [
+        {"module": "前台（PC/H5）-充值页", "points": [
+            _pt("TP001", "充值金额必填"),
+            _pt("TP002", "充值金额低于 10 元时提示「最低充值 10 元」", dim="边界值"),
+            _pt("TP003", "PC 端：充值记录列表每页显示 20 条", dim="数据"),
+            _pt("TP004", "H5 端：充值记录下拉加载，每次 10 条", dim="数据"),
+            _pt("TP005", "PC 端弹窗展示支付二维码，H5 端跳转支付页", dim="交互")]},
+    ]}
+    fill_point_terminals(analysis)
+    assert share_client_points(analysis) == {"merged": 0, "pc_only": 1, "h5_only": 1}
+    terms = {p["tp_id"]: p["terminal"] for e in analysis["test_points"] for p in e["points"]}
+    assert terms == {"TP001": "pc_h5", "TP002": "pc_h5", "TP003": "pc", "TP004": "h5", "TP005": "pc_h5"}   # 两端都提的是一条对比规则，留在通用
+    stats = point_terminal_stats(analysis["test_points"])
+    assert [(x["key"], x["label"], x["total"]) for x in stats] == [("pc_h5", "PC/H5 通用", 3), ("pc", "PC", 1), ("h5", "H5", 1)]
+
+
+ANALYST_PC_H5 = json.dumps({"modules": [
+    {"module": "PC端-投注页", "points": [{"point": "单注金额必填，空值不可提交", "dimension": "输入校验", "ref": "PC 投注 › 金额"},
+                                     {"point": "单注金额超过 5000 时提示超出限额", "dimension": "边界值", "ref": "PC 投注 › 限额"},
+                                     {"point": "PC 端支持键盘数字键快捷输入金额", "dimension": "交互", "ref": "PC 投注 › 快捷键"}]},
+    {"module": "H5端-投注页", "points": [{"point": "单注金额必填，空值不可提交", "dimension": "输入校验", "ref": "H5 投注 › 金额"},
+                                     {"point": "单注金额超过5000时提示超出限额", "dimension": "边界值", "ref": "H5 投注 › 限额"},
+                                     {"point": "H5 端横屏时投注面板收起为底部抽屉", "dimension": "交互", "ref": "H5 投注 › 横屏"}]},
+]}, ensure_ascii=False)
+
+
+async def test_任务拆解后_PC与H5通用一份_特有的按端单独生成(client):
+    app.state.llm = StubLLM([ANALYST_PC_H5, NO_GAP])
+    task_id = (await client.post("/api/v1/tasks", data={"text": "投注需求：PC 端与 H5 端", "confirm_points": "true"})).json()["task_id"]
+    t = (await client.get(f"/api/v1/tasks/{task_id}")).json()
+    stats = {x["key"]: x["total"] for x in t["point_terminals"]}
+    assert stats == {"pc_h5": 2, "pc": 1, "h5": 1}                                # 两端相同的 2 条只出一份，各端特有 1 条
+    assert t["analysis"]["shared_terminals"]["merged"] == 2
+    shared = [p for m in t["analysis"]["test_points"] for p in m["points"] if p["terminal"] == "pc_h5"]
+    assert all(p["merged_from"][0]["terminal"] == "h5" for p in shared)
+    # 先只生成通用这一份
+    await client.post(f"/api/v1/tasks/{task_id}/points/review", json={"items": [{"tp_id": p["tp_id"], "action": "approve"} for m in t["analysis"]["test_points"] for p in m["points"]]})
+    case = make_case(case_id="TC-投注-001", module="PC端-投注页", title="金额必填")
+    app.state.llm = StubLLM([generator_reply(case), review_reply(True)])
+    r = await client.post(f"/api/v1/tasks/{task_id}/confirm", json={"terminal": "pc_h5"})
+    assert r.status_code == 200, r.text
+    t = (await client.get(f"/api/v1/tasks/{task_id}")).json()
+    after = {x["key"]: x for x in t["point_terminals"]}
+    assert after["pc_h5"]["pending_generation"] == 0 and after["pc"]["pending_generation"] == 1 and after["h5"]["pending_generation"] == 1

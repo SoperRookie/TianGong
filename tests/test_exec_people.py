@@ -39,6 +39,7 @@ async def _setup(client):
     await client.post("/api/v1/projects", headers=admin, json={"name": "A"})
     for u, r in (("lead", "test_lead"), ("t1", "tester"), ("t2", "tester")):
         await client.put("/api/v1/projects/A/members", headers=admin, json={"username": u, "role": r})
+        app.state.auth.set_role(u, {"test_lead": "member"}.get(r, r))
     lead = await _login(client, "lead")
     cases = [make_case(), make_case(case_id="TC-下单-001", module="下单", title="下单成功"),
              make_case(case_id="TC-下单-002", module="下单", title="下单失败")]

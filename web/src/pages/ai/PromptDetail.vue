@@ -57,7 +57,7 @@ async function archive(v) {
     <template #back><router-link :to="{ name: 'prompts' }"><TgIcon name="back" :size="14" /> Prompt 管理</router-link></template>
     <template #badge><TgBadge v-if="p" :color="p.active_version !== 1 ? 'purple' : 'gray'" :text="p.active_version !== 1 ? '已定制' : '内置默认'" /></template>
     <template #sub><span class="mono">{{ key }}</span> · {{ p?.kind }} · {{ p?.where }}</template>
-    <template #actions><button v-if="auth.isAdmin && cur" type="button" class="btn primary" @click="openNew">基于 v{{ cur.version_no }} 新建版本</button></template>
+    <template #actions><button v-if="auth.has('sys.prompts') && cur" type="button" class="btn primary" @click="openNew">基于 v{{ cur.version_no }} 新建版本</button></template>
   </PageHeading>
   <div v-if="error" class="err-box">{{ error.message }}</div>
   <div v-if="loading && !p" class="page-loading"><span class="spinner" /> 加载中…</div>
@@ -75,7 +75,7 @@ async function archive(v) {
       </template>
       <div v-else class="pre" style="max-height:640px">{{ mode === 'expanded' ? expanded : cur?.content }}</div>
       <div v-if="cur" class="tiny muted" style="margin-top:6px">{{ cur.note || '（无说明）' }} · {{ cur.created_by || 'system' }} · {{ fmtTime(cur.created_at) }} · {{ num((cur.content || '').length) }} 字<template v-if="cur.activated_at"> · 激活于 {{ fmtTime(cur.activated_at) }}（{{ cur.activated_by || '—' }}）</template></div>
-      <div v-if="auth.isAdmin && cur && cur.status !== 'active'" class="row" style="margin-top:10px">
+      <div v-if="auth.has('sys.prompts') && cur && cur.status !== 'active'" class="row" style="margin-top:10px">
         <button type="button" class="btn success small" @click="activate(cur)">{{ cur.status === 'archived' ? '回滚到此版本' : '激活生效' }}</button>
         <button v-if="cur.status === 'draft'" type="button" class="btn small" @click="archive(cur)">归档草稿</button>
       </div>
@@ -86,7 +86,7 @@ async function archive(v) {
           <div v-for="v in versions" :key="v.version_no" class="row clickable" :class="{ cur: v.version_no === cur?.version_no }" @click="view(v)">
             <b>v{{ v.version_no }}</b> <TgBadge :color="ST[v.status]?.[1]" :text="ST[v.status]?.[0] || v.status" />
             <span class="tiny muted ellipsis" style="max-width:150px" :title="v.note">{{ v.note || '' }} · {{ fmtTime(v.created_at) }}</span>
-            <span v-if="auth.isAdmin && v.status !== 'active'" class="link tiny right" @click.stop="activate(v)">{{ v.status === 'archived' ? '回滚' : '激活' }}</span>
+            <span v-if="auth.has('sys.prompts') && v.status !== 'active'" class="link tiny right" @click.stop="activate(v)">{{ v.status === 'archived' ? '回滚' : '激活' }}</span>
           </div>
         </div>
       </TgPanel>

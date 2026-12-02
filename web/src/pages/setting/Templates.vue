@@ -49,7 +49,7 @@ async function downloadImport() { try { await api.download('/api/v1/cases/import
 <template>
   <PageHeading title="用例模板" sub="内置默认模板 + 上传 xlsx / docx 自动识别列映射；模板决定生成 Prompt 字段规范、规则校验与导出列。内部字段固定，模板列通过 maps_to 映射；映射不到的列作为自定义字段进 extras。">
     <template #actions>
-      <button v-if="auth.isAdmin" type="button" class="btn primary" @click="upFile = null; upName = ''; upDlg = true"><TgIcon name="upload" :size="14" /> 上传模板</button>
+      <button v-if="auth.has('sys.templates')" type="button" class="btn primary" @click="upFile = null; upName = ''; upDlg = true"><TgIcon name="upload" :size="14" /> 上传模板</button>
       <TgDropdown :items="[{ label: '下载用例导入模板（xlsx）', action: downloadImport, hint: '按默认模板列头' }]" />
     </template>
   </PageHeading>
@@ -60,7 +60,7 @@ async function downloadImport() { try { await api.download('/api/v1/cases/import
       <template v-else-if="tpl">
         <div class="panel-pad" style="padding-bottom:0">
           <div class="panel-head"><div><div class="panel-title">{{ tpl.name }} <TgBadge v-if="tpl.template_id === data?.default_id" color="blue" text="默认" /></div><div class="panel-hint">template_id <span class="mono">{{ tpl.template_id }}</span> · {{ tpl.columns.length }} 列</div></div>
-            <div v-if="auth.isAdmin" class="row"><button type="button" class="btn small" :disabled="tpl.template_id === data?.default_id" @click="setDefault(tpl)">设为默认</button><button type="button" class="btn small" @click="openMap(tpl)">编辑映射</button><button type="button" class="btn small danger" :disabled="tpl.template_id === 'builtin-default'" @click="remove(tpl)">删除</button></div>
+            <div v-if="auth.has('sys.templates')" class="row"><button type="button" class="btn small" :disabled="tpl.template_id === data?.default_id" @click="setDefault(tpl)">设为默认</button><button type="button" class="btn small" @click="openMap(tpl)">编辑映射</button><button type="button" class="btn small danger" :disabled="tpl.template_id === 'builtin-default'" @click="remove(tpl)">删除</button></div>
           </div>
         </div>
         <div class="table-wrap"><table class="table">

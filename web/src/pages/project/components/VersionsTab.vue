@@ -8,13 +8,15 @@ import { useUiStore } from '@/stores/ui'
 import { fmtAgo } from '@/utils/format'
 import { VERSION_STATUSES } from '@/utils/consts'
 import { useProjectActions } from './useProjectActions'
-import { TgPanel, TgTable, TgBadge, TgDialog, TgField, TgIcon } from '@/components/ui'
+import { TgPanel, TgTable, TgBadge, TgDialog, TgField, TgIcon, TgPager } from '@/components/ui'
+import { usePager } from '@/utils/usePager'
 const props = defineProps({ project: { type: String, required: true } })
 const emit = defineEmits(['changed'])
 const auth = useAuthStore(), ui = useUiStore()
 const { canDelete } = useProjectActions()
 const { data, loading, error, reload } = useLoad(() => api.get(`/api/v1/projects/${seg(props.project)}/versions`), { deps: [() => props.project] })
 const manage = computed(() => auth.can(props.project, 'version.manage'))
+const { page, size, total, rows: pageRows } = usePager(() => data.value?.versions || [])
 const cols = [{ key: 'name', title: '版本', w: '140px' }, { key: 'code', title: '编码', w: '90px' }, { key: 'description', title: '描述' }, { key: 'start_date', title: '开始', w: '100px' }, { key: 'planned_end', title: '计划结束', w: '100px' }, { key: 'actual_end', title: '实际结束', w: '100px' }, { key: 'status', title: '状态', w: '80px' }, { key: 'created', title: '创建', w: '120px' }, { key: 'ops', title: '', w: '100px' }]
 const dlg = ref(false), editing = ref(null), form = ref({}), saving = ref(false)
 const blank = () => ({ name: '', code: '', description: '', start_date: '', planned_end: '', actual_end: '', status: 'not_started' })
@@ -40,7 +42,7 @@ async function remove(v) {
   <div v-if="error" class="err-box mb">{{ error.message }}</div>
   <TgPanel title="项目版本" :hint="`${(data?.versions || []).length} 个 · 名称 / 编码 / 日期 / 状态；需求可关联版本，被引用的版本不可删`" :pad="false">
     <template #actions><button v-if="manage" type="button" class="btn small primary" @click="open(null)"><TgIcon name="plus" :size="13" /> 新建版本</button></template>
-    <TgTable :cols="cols" :rows="data?.versions || []" row-key="version_id" :loading="loading" empty="暂无版本" empty-hint="新建版本后，需求录入时可选择所属版本">
+    <TgTable :cols="cols" :rows="pageRows" row-key="version_id" :loading="loading" empty="暂无版本" empty-hint="新建版本后，需求录入时可选择所属版本">
       <template #cell-name="{ row }"><b>{{ row.name }}</b></template>
       <template #cell-code="{ row }"><span class="mono">{{ row.code || '—' }}</span></template>
       <template #cell-description="{ row }"><span class="muted">{{ row.description || '—' }}</span></template>
@@ -56,6 +58,7 @@ async function remove(v) {
         </span>
       </template>
     </TgTable>
+    <TgPager v-model:page="page" v-model:size="size" :total="total" auto />
   </TgPanel>
   <TgDialog v-model="dlg" :title="editing ? `编辑版本 · ${editing.name}` : '新建版本'" :ok="editing ? '保存' : '创建'" :busy="saving" @ok="save">
     <div class="form-grid">

@@ -61,6 +61,9 @@ _RULES: list[tuple[str, re.Pattern, str, str]] = [(m, re.compile(p), k, a) for m
     ("POST", r"^/api/v1/auth/users$", "user", "创建用户"),
     ("PUT", r"^/api/v1/auth/users/(?P<target>[^/]+)$", "user", "修改用户"),
     ("DELETE", r"^/api/v1/auth/users/(?P<target>[^/]+)$", "user", "删除用户"),
+    ("POST", r"^/api/v1/roles$", "user", "新建角色"),
+    ("PUT", r"^/api/v1/roles/(?P<target>[^/]+)$", "user", "修改角色权限"),
+    ("DELETE", r"^/api/v1/roles/(?P<target>[^/]+)$", "user", "删除角色"),
     ("POST", r"^/api/v1/projects$", "project", "创建项目"),
     ("PUT", r"^/api/v1/projects/(?P<target>[^/]+)$", "project", "修改项目"),
     ("POST", r"^/api/v1/projects/(?P<target>[^/]+)/profile/extract$", "project", "提炼项目画像"),
@@ -69,7 +72,7 @@ _RULES: list[tuple[str, re.Pattern, str, str]] = [(m, re.compile(p), k, a) for m
     ("POST", r"^/api/v1/projects/(?P<target>[^/]+)/knowledge/backfill$", "knowledge", "回溯沉淀历史知识"),
     ("POST", r"^/api/v1/knowledge/backfill$", "knowledge", "回溯沉淀全部项目"),
     ("DELETE", r"^/api/v1/projects/(?P<target>[^/]+)$", "project", "删除项目"),
-    ("PUT", r"^/api/v1/projects/(?P<target>[^/]+)/members$", "member", "设置成员角色"),
+    ("PUT", r"^/api/v1/projects/(?P<target>[^/]+)/members$", "member", "添加项目成员"),
     ("DELETE", r"^/api/v1/projects/(?P<target>[^/]+)/members/[^/]+$", "member", "移出成员"),
     ("POST", r"^/api/v1/projects/(?P<target>[^/]+)/versions$", "project", "新建版本"),
     ("PUT", r"^/api/v1/projects/(?P<target>[^/]+)/versions/[^/]+$", "project", "修改版本"),
@@ -169,8 +172,8 @@ _RULES: list[tuple[str, re.Pattern, str, str]] = [(m, re.compile(p), k, a) for m
     ("PUT", r"^/api/v1/business-lines/(?P<target>[^/]+)$", "project", "编辑产品线"),
     ("PUT", r"^/api/v1/requirements/(?P<target>[^/]+)/questions/[^/]+/level$", "requirement", "调整待确认事项等级"),
     ("DELETE", r"^/api/v1/business-lines/(?P<target>[^/]+)$", "project", "删除产品线"),
-    ("PUT", r"^/api/v1/business-lines/(?P<target>[^/]+)/members/[^/]+$", "project", "设置产品线成员"),
-    ("DELETE", r"^/api/v1/business-lines/(?P<target>[^/]+)/members/[^/]+$", "project", "移除产品线成员"),
+    ("PUT", r"^/api/v1/business-lines/(?P<target>[^/]+)/members/[^/]+$", "member", "添加产品线成员"),
+    ("DELETE", r"^/api/v1/business-lines/(?P<target>[^/]+)/members/[^/]+$", "member", "移除产品线成员"),
     ("POST", r"^/api/v1/knowledge/docs$", "knowledge", "上传知识文档"),
     ("POST", r"^/api/v1/knowledge/bugs$", "knowledge", "导入历史缺陷"),
     ("DELETE", r"^/api/v1/knowledge/docs/(?P<target>[^/]+)$", "knowledge", "删除知识文档"),
@@ -243,18 +246,23 @@ def record(*, user: str | None, ip: str, ua: str, kind: str, action: str, target
         logger.warning("操作日志写入失败：{}", e)
 
 
-def list_logs(*, project: str | None = None, kind: str | None = None, user: str | None = None,
+def list_logs(*, project: str | None = None, line: str | None = None, kind: str | None = None, user: str | None = None,
               keyword: str | None = None, since: str | None = None, security: bool | None = None,
               visible: set[str] | None = None, me: str | None = None, failed_only: bool = False,
               page: int = 1, page_size: int = 50) -> dict:
     """查询日志。kind_counts / users / projects 按「范围」（项目、时间、安全 / 业务、可见性）统计，
-    不随类型 / 操作人 / 关键词 / 只看失败 变化，供筛选下拉显示条数与候选。"""
+    不随类型 / 操作人 / 关键词 / 只看失败 变化，供筛选下拉显示条数与候选。
+    line：按项目筛选时传该项目所属产品线，产品线自身的操作（新建 / 编辑 / 成员增删）一并列出——
+    这些操作不挂在任何项目上，否则选中项目后就看不到。"""
     from app.db import wait_persist
 
     wait_persist()  # 日志走后台写入：刚完成的操作立即打开操作日志也要能看到
     scope = []
     if project:
-        scope.append(audit_log.c.project == project)
+        cond = audit_log.c.project == project
+        if line:
+            cond = cond | (audit_log.c.path.like("/api/v1/business-lines%") & (audit_log.c.target == line))
+        scope.append(cond)
     if since:
         scope.append(audit_log.c.at >= since)
     if security is not None:

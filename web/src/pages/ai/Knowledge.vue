@@ -4,18 +4,20 @@ import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, seg } from '@/api/client'
 import { useLoad } from '@/utils/useLoad'
+import { usePager } from '@/utils/usePager'
 import { useScopeStore } from '@/stores/scope'
 import { useAuthStore } from '@/stores/auth'
 import { useUiStore } from '@/stores/ui'
 import { fmtTime, num, shortId } from '@/utils/format'
-import { PageHeading, TgPanel, TgTable, TgBadge, TgSeg, TgTabs, TgDrawer, TgKv, TgEmpty, TgIcon, TgDropdown } from '@/components/ui'
+import { PageHeading, TgPanel, TgTable, TgBadge, TgSeg, TgTabs, TgDrawer, TgKv, TgEmpty, TgIcon, TgDropdown, TgPager } from '@/components/ui'
 import KnowledgeImportDialog from './components/KnowledgeImportDialog.vue'
 
 const route = useRoute(), router = useRouter(), scope = useScopeStore(), auth = useAuthStore(), ui = useUiStore()
 const tab = ref(route.query.tab || 'docs')
 const level = ref(route.query.level || ''), category = ref(route.query.category || '')
 const docId = ref(route.query.doc || '')
-watch([tab, level, category, docId], () => router.replace({ query: { ...route.query, tab: tab.value !== 'docs' ? tab.value : undefined, level: level.value || undefined, category: category.value || undefined, doc: docId.value || undefined } }))
+const page = ref(Math.max(1, +route.query.page || 1))
+watch([tab, level, category, docId, page], () => router.replace({ query: { ...route.query, tab: tab.value !== 'docs' ? tab.value : undefined, level: level.value || undefined, category: category.value || undefined, doc: docId.value || undefined, page: page.value > 1 ? String(page.value) : undefined } }))
 
 const { data: meta } = useLoad(() => api.get('/api/v1/knowledge/categories'))
 const CAT = computed(() => meta.value?.categories || {})
@@ -27,8 +29,9 @@ const { data, loading, error, reload } = useLoad(
   { deps: [() => scope.project, level, category] },
 )
 const docs = computed(() => data.value?.documents || [])
+const { size, total: docTotal, rows: pageDocs } = usePager(docs, { page, resetOn: [level, category, () => scope.project] })
 const cols = [{ key: 'source', title: '来源' }, { key: 'level', title: '层级', w: '70px' }, { key: 'space', title: '项目 / 模块' }, { key: 'category', title: '分类' }, { key: 'chunk_count', title: '切片', w: '60px', align: 'right' }, { key: 'embedding_model', title: 'Embedding' }, { key: 'created_at', title: '时间', w: '120px' }, { key: 'ops', title: '操作', w: '110px' }]
-const canDelete = d => d.level === 'public' || d.space === 'public' || d.space === 'default' ? auth.isAdmin : (auth.isAdmin || (auth.accessMode === 'member' && auth.can(d.space, 'knowledge.manage')))
+const canDelete = d => d.level === 'public' || d.space === 'public' || d.space === 'default' ? auth.has('sys.knowledge') : (auth.has('data.delete') && auth.can(d.space, 'knowledge.manage'))
 async function remove(d) {
   if (!await ui.confirm('删除知识文档？', `「${d.source}」的台账与全部 ${d.chunk_count} 个切片向量将被删除，不可恢复。`, { ok: '删除', danger: true })) return
   try { await api.del(`/api/v1/knowledge/docs/${d.doc_id}`); ui.toast('已删除'); if (docId.value === d.doc_id) docId.value = ''; reload(true) } catch (e) { ui.error(e) }
@@ -36,6 +39,7 @@ async function remove(d) {
 
 /* 文档详情抽屉 */
 const doc = ref(null), docLoading = ref(false)
+const { page: chunkPage, size: chunkSize, total: chunkTotal, rows: pageChunks } = usePager(() => doc.value?.chunks || [], { resetOn: [docId] })
 watch(docId, async id => {
   doc.value = null
   if (!id) return
@@ -54,13 +58,13 @@ async function search() {
 
 /* 导入 */
 const importOpen = ref(false)
-const canImport = computed(() => auth.isAdmin || scope.projects.some(p => auth.can(p.project, 'knowledge.manage')))
+const canImport = computed(() => auth.has('sys.knowledge') || scope.projects.some(p => auth.can(p.project, 'knowledge.manage')))
 
 /* 回溯沉淀（管理员） */
 const bf = ref(null), bfLoading = ref(false)
 let bfTimer = null
 async function loadBackfill() {
-  if (!auth.isAdmin) return
+  if (!auth.has('sys.knowledge')) return
   bfLoading.value = true
   try { bf.value = await api.get('/api/v1/knowledge/backfill') } catch (e) { ui.error(e) } finally { bfLoading.value = false }
   clearTimeout(bfTimer)
@@ -81,7 +85,7 @@ const INJECT = [['历史用例', 'knowledge_cases_block', 1, 1, 0, 1, 1, 1, 0], 
   <PageHeading title="知识库" sub="四类知识（历史用例 / 需求文档 / 业务规则 / 历史缺陷）× 三层范围（公共 / 项目 / 模块）；600 字切片 → text-embedding-3-large 3072 维 → 向量 + BM25 RRF 混合检索。">
     <template #actions>
       <button v-if="canImport" type="button" class="btn primary" @click="importOpen = true"><TgIcon name="upload" :size="14" /> 导入知识</button>
-      <TgDropdown v-if="auth.isAdmin" :items="[{ label: '回溯全部项目', action: backfillAll }, { label: '刷新台账', action: () => reload() }]" />
+      <TgDropdown v-if="auth.has('sys.knowledge')" :items="[{ label: '回溯全部项目', action: backfillAll }, { label: '刷新台账', action: () => reload() }]" />
       <button v-else type="button" class="btn" @click="reload()"><TgIcon name="refresh" :size="14" /> 刷新</button>
     </template>
   </PageHeading>
@@ -107,14 +111,14 @@ const INJECT = [['历史用例', 'knowledge_cases_block', 1, 1, 0, 1, 1, 1, 0], 
   </TgPanel>
 
   <TgPanel :pad="false">
-    <div class="panel-pad" style="padding-bottom:0"><TgTabs v-model="tab" :items="[{ key: 'docs', label: '知识台账', count: docs.length }, ...(auth.isAdmin ? [{ key: 'backfill', label: '回溯沉淀', count: bf?.items?.length }] : []), { key: 'inject', label: '注入规则' }]" /></div>
+    <div class="panel-pad" style="padding-bottom:0"><TgTabs v-model="tab" :items="[{ key: 'docs', label: '知识台账', count: docs.length }, ...(auth.has('sys.knowledge') ? [{ key: 'backfill', label: '回溯沉淀', count: bf?.items?.length }] : []), { key: 'inject', label: '注入规则' }]" /></div>
     <template v-if="tab === 'docs'">
       <div class="panel-pad filters" style="padding-bottom:10px">
         <TgSeg v-model="level" :items="[['', '全部层级'], ['public', '公共'], ['project', '项目'], ['module', '模块']]" />
         <select v-model="category" class="select"><option value="">全部分类</option><option v-for="(v, k) in CAT" :key="k" :value="k">{{ v }}</option></select>
         <span class="tiny muted">{{ scope.project ? `空间：${scope.project} + 公共层` : '全部可见空间' }}</span>
       </div>
-      <TgTable :cols="cols" :rows="docs" row-key="doc_id" :loading="loading" clickable :active-key="docId || null" empty="还没有知识" empty-hint="手工导入，或在项目设置开启自动沉淀后由任务 / 需求自动入库。" @row-click="d => docId = d.doc_id">
+      <TgTable :cols="cols" :rows="pageDocs" row-key="doc_id" :loading="loading" clickable :active-key="docId || null" empty="还没有知识" empty-hint="手工导入，或在项目设置开启自动沉淀后由任务 / 需求自动入库。" @row-click="d => docId = d.doc_id">
         <template #cell-source="{ row }"><div style="font-weight:650">{{ row.source }}</div><div class="sub">{{ row.origin_label }}<template v-if="row.origin_ref"> · <router-link v-if="row.origin === 'task'" :to="{ name: 'design-detail', params: { id: row.origin_ref } }" @click.stop>{{ shortId(row.origin_ref, 12) }}</router-link><router-link v-else-if="row.origin === 'requirement'" :to="{ name: 'req-detail', params: { id: row.origin_ref } }" @click.stop>{{ row.origin_ref }}</router-link><span v-else class="mono">{{ row.origin_ref }}</span></template> · {{ row.created_by || '—' }}</div></template>
         <template #cell-level="{ row }"><span class="tag">{{ LV[row.level] || row.level }}</span></template>
         <template #cell-space="{ row }">{{ row.space === 'default' ? '公共（历史）' : row.space }}{{ row.module ? ' / ' + row.module : '' }}</template>
@@ -124,7 +128,8 @@ const INJECT = [['历史用例', 'knowledge_cases_block', 1, 1, 0, 1, 1, 1, 0], 
         <template #cell-created_at="{ row }">{{ fmtTime(row.created_at) }}</template>
         <template #cell-ops="{ row }"><span @click.stop><a class="link" @click="docId = row.doc_id">查看</a><a v-if="canDelete(row)" class="link" style="margin-left:10px;color:#db5361" @click="remove(row)">删除</a></span></template>
       </TgTable>
-      <div class="table-footer"><span>{{ docs.length }} 条 · 公共层仅管理员可入库 / 删除；项目层按可见项目过滤，删除按可见范围模式收口</span></div>
+      <TgPager v-model:page="page" v-model:size="size" :total="docTotal" unit="篇" />
+      <div class="table-footer" style="border-top:0;padding-top:0"><span>公共层仅管理员可入库 / 删除；项目层按可见项目过滤，删除按可见范围模式收口</span></div>
     </template>
     <template v-else-if="tab === 'backfill'">
       <div class="table-wrap" :class="{ loading: bfLoading }"><table class="table">
@@ -163,10 +168,11 @@ const INJECT = [['历史用例', 'knowledge_cases_block', 1, 1, 0, 1, 1, 1, 0], 
     <template v-else-if="doc">
       <TgKv :pairs="[['doc_id', doc.doc_id], ['来源方式', `${doc.origin_label}${doc.origin_ref ? ' · ' + doc.origin_ref : ''}`], ['入库人', doc.created_by || '—'], ['时间', fmtTime(doc.created_at, true)], ['Embedding', doc.embedding_model], ['切片', `${doc.chunk_count} 片 · ${num(doc.total_chars)} 字`]]" />
       <h4>切片原文（向量库里实际保存的内容）</h4>
-      <div v-for="c in doc.chunks" :key="c.chunk_index" style="margin-bottom:10px">
+      <div v-for="c in pageChunks" :key="c.chunk_index" style="margin-bottom:10px">
         <div class="tiny muted">第 {{ c.chunk_index + 1 }} 片 · {{ c.chars }} 字</div>
         <div class="pre" style="max-height:none">{{ c.text }}</div>
       </div>
+      <TgPager v-model:page="chunkPage" v-model:size="chunkSize" :total="chunkTotal" unit="片" auto compact />
     </template>
   </TgDrawer>
 </template>

@@ -7,7 +7,8 @@ import { ref, computed, watch } from 'vue'
 import { api } from '@/api/client'
 import { useUiStore } from '@/stores/ui'
 import { fmtTime, fmtAgo } from '@/utils/format'
-import { TgBadge, TgEmpty, TgTabs } from '@/components/ui'
+import { TgBadge, TgEmpty, TgTabs, TgPager } from '@/components/ui'
+import { usePager } from '@/utils/usePager'
 import { useModels, withContentWarning, anItem, AN_EVIDENCE_KEYS } from './reqUtil'
 const props = defineProps({ r: { type: Object, required: true }, canEdit: Boolean, canAi: Boolean })
 const emit = defineEmits(['reload', 'go'])
@@ -33,6 +34,7 @@ const keyTabs = computed(() => (GROUPS.find(g => g[0] === group.value)?.[2] || [
 watch(group, g => { const keys = GROUPS.find(x => x[0] === g)?.[2]; if (keys && !keys.includes(key.value)) key.value = keys[0]; kw.value = '' })
 const editable = computed(() => props.canEdit && !viewingOld.value)
 const items = computed(() => (an.value?.[key.value] || []).map((x, i) => ({ i, n: i + 1, ...anItem(x) })).filter(x => !kw.value.trim() || x.text.toLowerCase().includes(kw.value.trim().toLowerCase()) || x.quote.toLowerCase().includes(kw.value.trim().toLowerCase())))
+const { page, size, total: pageTotal, rows: pageItems } = usePager(items, { resetOn: [group, key, kw] })
 
 // 分析要几分钟：后台跑、立即返回，详情页轮询 analysis_status；这里盯着状态从 running 变回来再报结果
 const running = computed(() => props.r.analysis_status === 'running'), started = ref(false)
@@ -130,7 +132,7 @@ async function evalSample() {
         <input v-model="kw" class="field small right" style="width:200px" placeholder="在本项内筛选…" />
       </div>
       <div v-if="items.length" class="list">
-        <div v-for="it in items" :key="it.i">
+        <div v-for="it in pageItems" :key="it.i">
           <div class="row" style="align-items:flex-start">
             <b class="mono" style="min-width:24px">{{ it.n }}</b>
             <div style="flex:1;min-width:0">
@@ -161,6 +163,7 @@ async function evalSample() {
         </div>
       </div>
       <TgEmpty v-else :title="kw ? `没有包含「${kw}」的条目` : 'AI 没有从需求中整理出这一项的内容'" />
+      <TgPager v-if="items.length" v-model:page="page" v-model:size="size" :total="pageTotal" auto />
       <div v-if="editable" class="mt">
         <template v-if="adding">
           <textarea v-model="addText" class="field" rows="2" placeholder="一条一个事实，写清数值、单位与方向" />

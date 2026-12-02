@@ -5,13 +5,15 @@ import { api } from '@/api/client'
 import { useUiStore } from '@/stores/ui'
 import { fmtTime } from '@/utils/format'
 import { PRIORITIES } from '@/utils/status'
-import { TgTable, TgPrio, TgBadge, TgDialog, TgField, TgEmpty } from '@/components/ui'
+import { TgTable, TgPrio, TgBadge, TgDialog, TgField, TgEmpty, TgPager } from '@/components/ui'
+import { usePager } from '@/utils/usePager'
 const props = defineProps({ plan: { type: Object, required: true }, canManage: Boolean })
 const emit = defineEmits(['reload'])
 const ui = useUiStore()
 const base = computed(() => `/api/v1/plans/${props.plan.plan_id}`)
 const tasks = ref([]), taskId = ref(''), module = ref(''), priority = ref(''), kw = ref('')
 const cases = ref([]), modules = ref([]), loading = ref(false), adding = ref(false), selected = ref(new Set())
+const { page, size, total, rows: pageCases } = usePager(cases, { resetOn: [taskId, module, priority, kw] })
 const taskLabel = t => `${t.source || t.task_id} · 已通过 ${t.approved} 条 · ${fmtTime(t.created_at).slice(0, 10)}`
 async function loadTasks() {
   try { tasks.value = (await api.get(`${base.value}/candidates`)).tasks || [] } catch (e) { ui.error(e); return }
@@ -96,13 +98,14 @@ function togglePick(k) { const s = new Set(picked.value); s.has(k) ? s.delete(k)
       <button type="button" class="btn small" :disabled="adding || !addable.length" @click="add(true)">按筛选全量加入 {{ addable.length }}</button>
       <button type="button" class="btn primary small" :disabled="adding || !selected.size" @click="add(false)">加入选中 {{ selected.size || '' }}</button>
     </div>
-    <TgTable :cols="cols" :rows="cases" row-key="uid" :loading="loading" dense selectable v-model:selected="selected" empty="该筛选条件下没有可加入的已通过用例" empty-hint="候选池只列评审通过的正式用例">
+    <TgTable :cols="cols" :rows="pageCases" row-key="uid" :loading="loading" dense selectable v-model:selected="selected" empty="该筛选条件下没有可加入的已通过用例" empty-hint="候选池只列评审通过的正式用例">
       <template #cell-case_id="{ row }"><span class="mono">{{ row.case_id }}</span><div class="sub">v{{ row.version || 1 }}</div></template>
       <template #cell-title="{ row }">{{ row.title }}<div v-if="row.keywords" class="sub">{{ row.keywords }}</div></template>
       <template #cell-module="{ row }"><span class="small">{{ row.module || '—' }}</span></template>
       <template #cell-priority="{ row }"><TgPrio :p="row.priority" /></template>
       <template #cell-state="{ row }"><TgBadge v-if="row.added" status="approved" text="已在计划" /><span v-else class="muted tiny">可加入</span></template>
     </TgTable>
+    <TgPager v-model:page="page" v-model:size="size" :total="total" auto />
     <div class="tiny muted" style="padding:8px 2px">只收「已通过」的正式用例；加入即完整快照并引用版本号，之后正式用例修改不影响计划。</div>
   </template>
   <TgDialog v-model="selOpen" title="AI 挑选计划用例" wide no-foot>

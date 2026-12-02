@@ -5,21 +5,23 @@ import { ref, computed, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, seg } from '@/api/client'
 import { useLoad } from '@/utils/useLoad'
+import { usePager } from '@/utils/usePager'
 import { useScopeStore } from '@/stores/scope'
 import { useAuthStore } from '@/stores/auth'
 import { useUiStore } from '@/stores/ui'
 import { fmtAgo } from '@/utils/format'
-import { useProjectActions, LINE_ROLES, lineRoleLabel } from './components/useProjectActions'
+import { useProjectActions } from './components/useProjectActions'
 import ProjectDialog from './components/ProjectDialog.vue'
-import { PageHeading, TgPanel, TgTable, TgDialog, TgDrawer, TgField, TgDropdown, TgEmpty, TgIcon } from '@/components/ui'
+import { PageHeading, TgPanel, TgTable, TgDialog, TgDrawer, TgField, TgDropdown, TgEmpty, TgIcon, TgPager } from '@/components/ui'
 const route = useRoute(), router = useRouter(), scope = useScopeStore(), auth = useAuthStore(), ui = useUiStore()
 const { canManageLine } = useProjectActions()
 const { data, loading, error, reload } = useLoad(() => api.get('/api/v1/business-lines'))
 const lines = computed(() => data.value?.business_lines || [])
 const kw = ref('')
 const shown = computed(() => { const k = kw.value.trim().toLowerCase(); return k ? lines.value.filter(l => [l.name, l.code, l.description, l.owner, ...(l.project_names || [])].some(x => (x || '').toLowerCase().includes(k))) : lines.value })
+const { page, size, total, rows: pageLines } = usePager(shown, { resetOn: [kw] })
 const cols = [{ key: 'name', title: '名称', w: '180px' }, { key: 'code', title: '编码', w: '80px' }, { key: 'description', title: '说明' }, { key: 'owner', title: '负责人', w: '90px' }, { key: 'projects', title: '所含项目' }, { key: 'members', title: '成员', w: '70px' }, { key: 'created', title: '创建', w: '120px' }, { key: 'ops', title: '', w: '60px' }]
-const canCreate = computed(() => auth.isAdmin || auth.accessMode === 'open')
+const canCreate = computed(() => auth.has('line.manage'))
 const modeLabel = computed(() => ({ open: '开放（全员可见）', line: '按产品线成员', member: '按项目成员' }[auth.accessMode] || auth.accessMode))
 /* 新建 / 编辑 */
 const dlg = ref(false), editing = ref(null), form = ref({}), saving = ref(false)
@@ -43,10 +45,10 @@ async function remove(l) {
   try { await api.del(`/api/v1/business-lines/${seg(l.name)}`, undefined, l.projects ? { query: { detach: true } } : undefined); ui.toast('产品线已删除'); if (scope.line === l.name) scope.setLine(''); await Promise.all([reload(true), scope.load(true), auth.fetchMe()]) } catch (e) { ui.error(e) }
 }
 /* 成员抽屉 */
-const drawer = ref(false), cur = ref(null), mUser = ref(''), mRole = ref('member'), users = ref([]), mBusy = ref(false)
+const drawer = ref(false), cur = ref(null), mUser = ref(''), users = ref([]), mBusy = ref(false)
 const curLine = computed(() => lines.value.find(l => l.name === cur.value) || null)
-const members = computed(() => Object.entries(curLine.value?.members || {}))
-async function openMembers(l) { cur.value = l.name; drawer.value = true; mUser.value = ''; mRole.value = 'member'; if (!users.value.length) { try { users.value = (await api.get('/api/v1/auth/users/lookup')).users || [] } catch { /* 无联想 */ } } }
+const members = computed(() => Object.keys(curLine.value?.members || {}).map(u => [u]))
+async function openMembers(l) { cur.value = l.name; drawer.value = true; mUser.value = ''; if (!users.value.length) { try { users.value = (await api.get('/api/v1/auth/users/lookup')).users || [] } catch { /* 无联想 */ } } }
 async function memberReq(method, username, body) {
   mBusy.value = true
   try {
@@ -55,9 +57,8 @@ async function memberReq(method, username, body) {
     auth.fetchMe()
   } catch (e) { ui.error(e); throw e } finally { mBusy.value = false }
 }
-async function addMember() { const u = mUser.value.trim(); if (!u) return ui.toast('请输入用户名', 'warn'); try { await memberReq('PUT', u, { role: mRole.value }); mUser.value = ''; ui.toast(`已添加 ${u}`) } catch { /* 已提示 */ } }
-async function setRole(u, role) { try { await memberReq('PUT', u, { role }); ui.toast('角色已更新') } catch { /* 已提示 */ } }
-async function removeMember(u) { if (!await ui.confirm('移除成员？', `把 ${u} 从产品线「${cur.value}」移除？按产品线模式下该用户将看不到此产品线的项目。`, { ok: '移除', danger: true })) return; try { await memberReq('DELETE', u); ui.toast('已移除') } catch { /* 已提示 */ } }
+async function addMember() { const u = mUser.value.trim(); if (!u) return ui.toast('请输入用户名', 'warn'); try { await memberReq('PUT', u, {}); mUser.value = ''; ui.toast(`已添加 ${u}`) } catch { /* 已提示 */ } }
+async function removeMember(u) { if (!await ui.confirm('移除成员？', `把 ${u} 从产品线「${cur.value}」移除？该用户将看不到此产品线的项目（另有项目成员身份的除外）。`, { ok: '移除', danger: true })) return; try { await memberReq('DELETE', u); ui.toast('已移除') } catch { /* 已提示 */ } }
 /* 从项目列表「编辑产品线」带 edit=名 进来 */
 watch([lines, () => route.query.edit], ([ls, e]) => { if (e && ls.length && !dlg.value) { const l = ls.find(x => x.name === e); if (l) { openDlg(l); router.replace({ query: {} }) } } }, { immediate: true })
 const newProjDlg = ref(false), presetLine = ref('')
@@ -67,19 +68,19 @@ function menu(l) {
   else items.push({ label: '查看成员', action: () => openMembers(l) })
   if (canManageLine(l.name)) items.push({ label: '＋ 在此产品线新建项目', action: () => { presetLine.value = l.name; newProjDlg.value = true } })
   if (scope.line !== l.name) items.push({ label: '设为工作范围（该产品线全部项目）', action: () => { scope.setLine(l.name); ui.toast(`工作范围已切换到「${l.name} / 全部项目」`) } })
-  if (auth.isAdmin) items.push({ divider: true }, { label: '删除…', danger: true, action: () => remove(l) })
+  if (auth.has('line.delete')) items.push({ divider: true }, { label: '删除…', danger: true, action: () => remove(l) })
   return items
 }
 </script>
 <template>
-  <PageHeading title="产品线" :sub="`${lines.length} 条 · 项目通过 business_line 归属；同产品线项目共享历史用例复用提示；「按产品线成员」模式下产品线成员可见线内全部项目。当前可见范围：${modeLabel}。`">
+  <PageHeading title="产品线" :sub="`${lines.length} 条 · 项目通过 business_line 归属；同产品线项目共享历史用例复用提示；产品线成员可见线内全部项目，未加入的普通用户看不到该产品线（开放模式除外）。当前可见范围：${modeLabel}。`">
     <template #actions><button v-if="canCreate" type="button" class="btn primary" @click="openDlg(null)"><TgIcon name="plus" :size="14" /> 新建产品线</button></template>
   </PageHeading>
   <div v-if="error" class="err-box mb">{{ error.message }}</div>
   <div class="grid-2">
     <TgPanel :pad="false">
       <div class="filters panel-pad" style="padding-bottom:10px"><input v-model="kw" class="field" style="width:240px" placeholder="搜索名称 / 编码 / 项目" /><span class="grow" /><span class="muted tiny">项目字段上出现过但未登记的产品线会自动登记</span></div>
-      <TgTable :cols="cols" :rows="shown" row-key="name" :loading="loading" empty="还没有产品线" :empty-hint="canCreate ? '点击右上角「新建产品线」' : ''">
+      <TgTable :cols="cols" :rows="pageLines" row-key="name" :loading="loading" empty="还没有产品线" :empty-hint="canCreate ? '点击右上角「新建产品线」' : ''">
         <template #cell-name="{ row }"><b>{{ row.name }}</b><span v-if="row.name === scope.line" class="badge blue" style="margin-left:6px">当前范围</span></template>
         <template #cell-code="{ row }"><span class="mono">{{ row.code || '—' }}</span></template>
         <template #cell-description="{ row }"><span class="muted">{{ row.description || '—' }}</span></template>
@@ -89,14 +90,15 @@ function menu(l) {
         <template #cell-created="{ row }"><span class="muted">{{ row.created_by || '—' }} · {{ fmtAgo(row.created_at) }}</span></template>
         <template #cell-ops="{ row }"><TgDropdown icon small :items="menu(row)" /></template>
       </TgTable>
+      <TgPager v-model:page="page" v-model:size="size" :total="total" unit="条" auto />
     </TgPanel>
-    <TgPanel title="产品线角色折算" hint="与「设置 › 访问控制」的数据可见范围三模式配合">
+    <TgPanel title="成员与权限" hint="成员管能看什么，角色管能做什么">
       <div class="list">
-        <div><b>产品线管理员</b><div class="tiny muted">对线内全部项目视同项目管理员；按产品线模式下可维护本产品线并在线内新建项目</div></div>
-        <div><b>产品线成员</b><div class="tiny muted">按产品线模式下可见线内项目，折算为测试负责人；与直接项目角色取等级高者</div></div>
-        <div><b>只读</b><div class="tiny muted">折算为只读人员</div></div>
+        <div><b>产品线成员</b><div class="tiny muted">能看到线内全部项目（含之后新建的）；未加入的普通用户看不到该产品线</div></div>
+        <div><b>能做什么</b><div class="tiny muted">由每个人的角色决定：设置 › 用户与安全里给人选角色，设置 › 角色权限里勾选功能</div></div>
+        <div><b>维护产品线</b><div class="tiny muted">角色勾选了「产品线维护」的成员可以编辑本产品线、管理成员；勾选「新建项目」的可在线内建项目</div></div>
         <div><b>跨项目知识</b><div class="tiny muted">同产品线其他未归档项目的历史正式用例可作复用提示（相似度 ≥ 0.78）</div></div>
-        <div><b>删除</b><div class="tiny muted">任何模式下删除产品线只有系统管理员；有项目归属时解除归属后删，项目保留</div></div>
+        <div><b>删除</b><div class="tiny muted">删除产品线需要角色勾选「删除产品线」（平台级）；有项目归属时解除归属后删，项目保留</div></div>
       </div>
     </TgPanel>
   </div>
@@ -109,20 +111,19 @@ function menu(l) {
     <TgField label="负责人" hint="纯文本，不校验用户"><input v-model="form.owner" class="field" /></TgField>
     <TgField label="说明"><textarea v-model="form.description" class="field" rows="2" /></TgField>
   </TgDialog>
-  <TgDrawer v-model="drawer" :title="`产品线成员 · ${cur || ''}`" :sub="auth.accessMode === 'line' ? '成员可见并可操作该产品线下全部项目（管理员 = 项目管理员，成员 = 测试负责人，只读 = 只读）' : `当前为「${modeLabel}」模式，此处设置在系统管理员把数据可见范围切为「按产品线成员」后生效`">
+  <TgDrawer v-model="drawer" :title="`产品线成员 · ${cur || ''}`" :sub="auth.accessMode === 'open' ? '当前为「开放」模式：所有登录用户都能看到全部项目，成员设置不起限制作用；要按成员控制，请系统管理员在「设置 › 访问控制」把数据可见范围改为按产品线成员或按项目成员' : '成员能看到该产品线下的全部项目；能做什么由各自的角色决定（设置 › 用户与安全里给人选角色）。未加入的普通用户看不到该产品线'">
     <div v-if="curLine && canManageLine(curLine.name)" class="row mb">
       <input v-model="mUser" class="field" style="width:180px" list="tg-line-users" placeholder="用户名" @keydown.enter="addMember" />
       <datalist id="tg-line-users"><option v-for="u in users" :key="u.username" :value="u.username">{{ u.name || u.username }}</option></datalist>
-      <select v-model="mRole" class="select"><option v-for="(l, k) in LINE_ROLES" :key="k" :value="k">{{ l }}</option></select>
       <button type="button" class="btn small primary" :disabled="mBusy" @click="addMember">添加</button>
     </div>
     <table v-if="members.length" class="table dense">
       <thead><tr><th>用户名</th><th style="width:170px">角色</th><th style="width:60px"></th></tr></thead>
       <tbody><tr v-for="[u, r] in members" :key="u"><td><b>{{ u }}</b><span v-if="u === auth.me" class="tag" style="margin-left:6px">我</span></td>
-        <td><select v-if="canManageLine(curLine.name)" class="select small" :value="r" :disabled="mBusy" @change="setRole(u, $event.target.value)"><option v-for="(l, k) in LINE_ROLES" :key="k" :value="k">{{ l }}</option></select><span v-else class="tag">{{ lineRoleLabel(r) }}</span></td>
+        <td><span v-if="curLine.member_roles?.[u]" class="tag">{{ curLine.member_roles[u] }}</span><span v-else class="muted">—</span></td>
         <td><button v-if="canManageLine(curLine.name)" type="button" class="btn ghost small" style="color:var(--red)" :disabled="mBusy" @click="removeMember(u)">移除</button></td></tr></tbody>
     </table>
-    <TgEmpty v-else title="还没有成员" hint="按产品线模式下，未加入的普通用户看不到该产品线的项目" />
+    <TgEmpty v-else title="还没有成员" hint="未加入的普通用户看不到该产品线的项目（开放模式除外）" />
     <div v-if="curLine" class="mt"><div class="panel-title mb">所含项目（{{ curLine.projects }}）</div><span class="inline-list"><router-link v-for="p in curLine.project_names || []" :key="p" class="tag" :to="{ name: 'project-detail', params: { name: p } }">{{ p }}</router-link><span v-if="!(curLine.project_names || []).length" class="muted">—</span></span></div>
   </TgDrawer>
   <ProjectDialog v-model="newProjDlg" :preset-line="presetLine" @saved="reload(true)" />

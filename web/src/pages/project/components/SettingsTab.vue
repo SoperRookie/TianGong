@@ -50,7 +50,7 @@ function onSaved(name) { if (name !== props.project) emit('renamed', name); else
           <span v-if="!admin" class="muted tiny">仅项目管理员可变更状态</span>
         </div>
       </TgPanel>
-      <TgPanel v-if="auth.isAdmin" title="危险区">
+      <TgPanel v-if="auth.has('project.delete')" title="危险区">
         <div class="danger-zone">
           <div class="row"><div><b>删除项目</b><div class="tiny muted">先预检项目内容：空项目直接删除；非空须输入项目名确认并连同需求 / 计划 / 任务一起删除（任务进回收站）。仅系统管理员。</div></div><button type="button" class="btn small danger right" @click="delDlg = true">删除项目…</button></div>
         </div>

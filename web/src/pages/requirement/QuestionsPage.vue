@@ -11,7 +11,8 @@ import { useAuthStore } from '@/stores/auth'
 import { useUiStore } from '@/stores/ui'
 import { useBadgeStore } from '@/stores/badge'
 import { num } from '@/utils/format'
-import { PageHeading, TgPanel, TgStat, TgTabs, TgEmpty, TgBadge } from '@/components/ui'
+import { usePager, groupRows } from '@/utils/usePager'
+import { PageHeading, TgPanel, TgStat, TgTabs, TgEmpty, TgBadge, TgPager } from '@/components/ui'
 import QuestionRow from './components/QuestionRow.vue'
 const route = useRoute(), router = useRouter(), scope = useScopeStore(), auth = useAuthStore(), ui = useUiStore(), badge = useBadgeStore()
 const tab = ref(route.query.tab || 'open'), kw = ref('')
@@ -33,7 +34,6 @@ async function load() {
   } catch (e) { if (my === seq) error.value = e } finally { if (my === seq) loading.value = false }
 }
 watch([() => scope.project, () => scope.line], load, { immediate: true })
-watch(tab, t => router.replace({ query: { ...route.query, tab: t === 'open' ? undefined : t } }))
 async function refreshOne(reqId) {
   try { const r = await api.get(`/api/v1/requirements/${reqId}`); const i = reqs.value.findIndex(x => x.req_id === reqId); if (i >= 0) reqs.value[i] = r } catch { load() }
   badge.refresh(true)
@@ -43,12 +43,17 @@ const inScope = computed(() => all.value.filter(({ q, r }) => (!scope.module || 
 const isOpen = q => q.status === 'open', isMust = q => isOpen(q) && (q.level || 'must') === 'must', isSugg = q => isOpen(q) && (q.level || 'must') === 'suggest'
 const counts = computed(() => ({ open: inScope.value.filter(x => isOpen(x.q)).length, must: inScope.value.filter(x => isMust(x.q)).length, suggest: inScope.value.filter(x => isSugg(x.q)).length, done: inScope.value.filter(x => !isOpen(x.q)).length, all: inScope.value.length }))
 const tabs = computed(() => [{ key: 'open', label: '待确认', count: counts.value.open }, { key: 'must', label: '必须', count: counts.value.must }, { key: 'suggest', label: '建议', count: counts.value.suggest }, { key: 'done', label: '已确认', count: counts.value.done }, { key: 'all', label: '全部', count: counts.value.all }])
-const groups = computed(() => {
+/* 当前页签下的事项（平铺，保持需求排序）→ 分页 → 当前页再按需求分组 */
+const shown = computed(() => {
   const f = tab.value
   const keep = q => f === 'all' || (f === 'open' ? isOpen(q) : f === 'must' ? isMust(q) : f === 'suggest' ? isSugg(q) : !isOpen(q))
-  return reqs.value.map(r => ({ r, qs: inScope.value.filter(x => x.r === r && keep(x.q)).map(x => x.q) })).filter(g => g.qs.length)
+  return reqs.value.flatMap(r => inScope.value.filter(x => x.r === r && keep(x.q)))
 })
-watch(() => groups.value.length, () => { scope.moduleCounts = null })
+const page = ref(Math.max(1, +route.query.page || 1))
+const { size, total, rows: pageRows } = usePager(shown, { page, resetOn: [tab, kw, () => scope.project, () => scope.line, () => scope.module] })
+const groups = computed(() => groupRows(pageRows.value, x => x.r).map(([r, xs]) => ({ r, qs: xs.map(x => x.q) })))
+watch([tab, page], () => router.replace({ query: { ...route.query, tab: tab.value === 'open' ? undefined : tab.value, page: page.value > 1 ? String(page.value) : undefined } }))
+watch(() => shown.value.length, () => { scope.moduleCounts = null })
 onBeforeUnmount(() => { scope.moduleCounts = null })
 async function run(reqId, fn, msg) { try { await fn(); if (msg) ui.toast(msg); await refreshOne(reqId) } catch (e) { ui.error(e) } }
 const base = r => `/api/v1/requirements/${r.req_id}/questions`
@@ -94,6 +99,7 @@ const goto = (r) => router.push({ name: 'req-detail', params: { id: r.req_id, st
         <QuestionRow v-for="q in g.qs" :key="q.q_id" :q="q" :can-edit="auth.can(g.r.project, 'requirement.edit')" :labels="g.r.analysis_labels || {}" @answer="a => answer(g.r, q, a)" @adopt="adopt(g.r, q)" @level="p => level(g.r, q, p)" @reopen="reopen(g.r, q)" />
       </div>
     </div>
+    <TgPager v-if="groups.length || page > 1" v-model:page="page" v-model:size="size" :total="total" auto />
   </TgPanel>
 </template>
 <style scoped>

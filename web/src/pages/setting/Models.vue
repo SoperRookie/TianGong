@@ -14,7 +14,7 @@ const { data: pub, reload: reloadPub } = useLoad(() => api.get('/api/v1/models')
 const cfg = ref(null), loading = ref(false), error = ref(null), saving = ref(false), dirty = ref(false)
 const head = reactive({ default_model: '', max_retries: 1, monthly_budget_usd: 0 })
 async function load() {
-  if (!auth.isAdmin) return
+  if (!auth.has('sys.models')) return
   loading.value = true; error.value = null
   try { cfg.value = await api.get('/api/v1/models/config'); Object.assign(head, { default_model: cfg.value.default_model || '', max_retries: cfg.value.max_retries, monthly_budget_usd: cfg.value.monthly_budget_usd }); dirty.value = false } catch (e) { error.value = e } finally { loading.value = false }
 }
@@ -54,9 +54,9 @@ async function testAll() { for (const m of models.value) await test(m) }
 const hasReasoning = m => !!m.reasoning_effort
 </script>
 <template>
-  <PageHeading title="模型配置" :sub="auth.isAdmin ? 'config/models.yaml 由本页管理：默认模型、失败重试、月预算、各模型接入与降级链路；密钥只存环境变量名（服务器 .env），页面不回显密钥。保存整体校验后原子写回并热重载。' : '可用模型清单与默认模型；完整接入配置仅管理员可见。'">
+  <PageHeading title="模型配置" :sub="auth.has('sys.models') ? 'config/models.yaml 由本页管理：默认模型、失败重试、月预算、各模型接入与降级链路；密钥只存环境变量名（服务器 .env），页面不回显密钥。保存整体校验后原子写回并热重载。' : '可用模型清单与默认模型；完整接入配置仅管理员可见。'">
     <template #actions>
-      <template v-if="auth.isAdmin">
+      <template v-if="auth.has('sys.models')">
         <button type="button" class="btn primary" @click="openNew"><TgIcon name="plus" :size="14" /> 添加模型</button>
         <TgDropdown :items="[{ label: '全部连通性测试', action: testAll, hint: '各发一次 ping' }, { label: '重新读取配置', action: load }]" />
       </template>
@@ -70,7 +70,7 @@ const hasReasoning = m => !!m.reasoning_effort
     <TgStat label="月预算" :value="cfg ? (cfg.monthly_budget_usd ? '$' + num(cfg.monthly_budget_usd) : '未设') : '—'" foot="用量统计页按单价折算余额" icon="chart" color="green" :to="{ name: 'usage' }" />
   </div>
 
-  <template v-if="auth.isAdmin">
+  <template v-if="auth.has('sys.models')">
     <TgPanel class="mb" title="全局参数" hint="改动后点保存；各用途模型：默认模型为生成 / 评审 / 分析的兜底，需求提取模型与 Embedding 由配置项决定">
       <div class="row gap">
         <TgField label="默认模型" inline><select v-model="head.default_model" class="select" @change="dirty = true"><option v-for="n in names" :key="n" :value="n">{{ n }}</option></select></TgField>

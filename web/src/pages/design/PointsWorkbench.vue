@@ -6,12 +6,13 @@ import { useRoute, useRouter } from 'vue-router'
 import { api } from '@/api/client'
 import { useLoad } from '@/utils/useLoad'
 import { useKeys } from '@/utils/useKeys'
+import { usePager, groupRows, makeSetQ } from '@/utils/usePager'
 import { useScopeStore } from '@/stores/scope'
 import { useAuthStore } from '@/stores/auth'
 import { useUiStore } from '@/stores/ui'
 import { useBadgeStore } from '@/stores/badge'
 import { taskTerminals, terminalLabel } from '@/utils/terminals'
-import { TgSeg, TgTabs, TgEmpty, TgDropdown, TgDialog, TgField, TgBadge } from '@/components/ui'
+import { TgSeg, TgTabs, TgEmpty, TgDropdown, TgDialog, TgField, TgBadge, TgPager } from '@/components/ui'
 import WbShell from './components/WbShell.vue'
 import WbTaskPicker from './components/WbTaskPicker.vue'
 import WbRejectForm from './components/WbRejectForm.vue'
@@ -33,7 +34,7 @@ watch(tid, v => { if (v) reload() }, { immediate: true })
 const project = computed(() => task.value?.context?.project || scope.project)
 const can = a => auth.can(project.value, a)
 const canReview = computed(() => can('point.review')), canEdit = computed(() => can('point.edit')), canAi = computed(() => can('point.ai')), canExport = computed(() => can('case.export'))
-const canDelete = computed(() => canEdit.value && (auth.isAdmin || auth.accessMode === 'members'))
+const canDelete = computed(() => canEdit.value && auth.has('data.delete'))
 const me = computed(() => auth.me)
 const taskTitle = computed(() => task.value?.context?.requirement_title || (task.value?.sources || []).join('、') || tid.value)
 const confirmable = computed(() => task.value?.status === 'awaiting_confirmation')
@@ -48,13 +49,14 @@ const points = computed(() => {
 })
 const modules = computed(() => [...new Set(points.value.map(p => p.module))])
 
-/* ---------- URL 状态：sel / tab / filter / terminal ---------- */
-const setQ = patch => { const q = { ...route.query, ...patch }; Object.keys(q).forEach(k => (q[k] === '' || q[k] == null) && delete q[k]); router.replace({ query: q }) }
-const tab = computed({ get: () => route.query.tab || 'points', set: v => setQ({ tab: v === 'points' ? '' : v, sel: '' }) })
-const filter = computed({ get: () => route.query.filter || 'pending', set: v => setQ({ filter: v === 'pending' ? '' : v }) })
-const terminal = computed({ get: () => route.query.terminal ?? scope.terminal ?? '', set: v => { setQ({ terminal: v }); if (scope.terminal !== v) scope.setTerminal(v) } })
-watch(() => scope.terminal, v => { if ((route.query.terminal || '') !== (v || '')) setQ({ terminal: v }) })
+/* ---------- URL 状态：sel / tab / filter / terminal / page ---------- */
+const setQ = makeSetQ(route, router)
+const tab = computed({ get: () => route.query.tab || 'points', set: v => setQ({ tab: v === 'points' ? '' : v, sel: '', page: '' }) })
+const filter = computed({ get: () => route.query.filter || 'pending', set: v => setQ({ filter: v === 'pending' ? '' : v, page: '' }) })
+const terminal = computed({ get: () => route.query.terminal ?? scope.terminal ?? '', set: v => { setQ({ terminal: v, page: '' }); if (scope.terminal !== v) scope.setTerminal(v) } })
+watch(() => scope.terminal, v => { if ((route.query.terminal || '') !== (v || '')) setQ({ terminal: v, page: '' }) })
 const sel = computed({ get: () => route.query.sel || '', set: v => setQ({ sel: v }) })
+const page = computed({ get: () => Math.max(1, +route.query.page || 1), set: v => setQ({ page: v > 1 ? String(v) : '' }) })
 const q = ref(''), dim = ref('')
 
 /* ---------- 列表筛选 ---------- */
@@ -65,15 +67,27 @@ const shown = computed(() => {
   return inScope.value.filter(p => (filter.value === 'all' || (filter.value === 'ai_review' ? !!p.ai_review : p.status === filter.value)) && (!dim.value || p.dimension === dim.value)
     && (!kw || `${p.tp_id} ${p.point} ${p.module} ${p.ref || ''} ${p.basis || ''}`.toLowerCase().includes(kw)))
 })
-const groups = computed(() => { const m = new Map(); shown.value.forEach(p => { if (!m.has(p.module)) m.set(p.module, []); m.get(p.module).push(p) }); return [...m.entries()] })
+/* 左列表分页：按筛选结果切片再按模块分组；选中项变化时翻到它所在页，翻页时选中新页第一条；搜索 / 维度 / 模块筛选变化回第 1 页 */
+const { size: pageSize, total: pageTotal, cur: curPage, rows: pagePoints, pageOf } = usePager(shown, { page })
+watch([q, dim, () => scope.module], () => { if (page.value !== 1) page.value = 1 })
+const groups = computed(() => groupRows(pagePoints.value, p => p.module))
 const cur = computed(() => points.value.find(p => p.tp_id === sel.value) || null)
-watch([shown, loading], () => { if (loading.value) return; if (!cur.value || !shown.value.some(p => p.tp_id === sel.value)) { const first = shown.value[0]; if (first && first.tp_id !== sel.value) sel.value = first.tp_id } })
+let located = false
+watch([pagePoints, loading], () => {
+  if (loading.value) return
+  const onPage = pagePoints.value.some(p => p.tp_id === sel.value)
+  if (!located) { located = true; if (sel.value && !onPage && shown.value.some(p => p.tp_id === sel.value)) { page.value = pageOf(p => p.tp_id === sel.value); return } }
+  if (!cur.value || !onPage) { const first = pagePoints.value[0]; if (first && first.tp_id !== sel.value) sel.value = first.tp_id }
+})
+function goPage(p) { setQ({ page: p > 1 ? String(p) : '', sel: '' }) }
 // 模块树计数（离开置 null）
 watch([points, () => scope.flatModules], () => {
   if (!task.value) return
   const counts = {}; scope.flatModules.forEach(n => { counts[n.name] = points.value.filter(p => (p.module || '').includes(n.name)).length }); scope.moduleCounts = counts
 }, { immediate: true })
 onBeforeUnmount(() => { scope.moduleCounts = null; stopEditing() })
+/* PC 与 H5 大体相同：相同的只出一份「PC/H5 通用」，各端特有的在各自的端里 */
+const sharedInfo = computed(() => { const s = task.value?.analysis?.shared_terminals; return s && (s.merged || s.pc_only || s.h5_only) ? s : null })
 const terminalTabs = computed(() => [{ key: '', label: '全部端', count: points.value.length }, ...(task.value?.point_terminals || []).map(t => ({ key: t.key, label: t.label, count: t.pending ? `${t.pending}/${t.total}` : t.total }))])
 const curLog = computed(() => (task.value?.point_review_log || []).filter(l => l.tp_id === cur.value?.tp_id))
 const holder = computed(() => (task.value?.editing || []).find(e => e.kind === 'point' && e.entity_id === cur.value?.tp_id && e.by !== me.value) || null)
@@ -82,7 +96,7 @@ const holder = computed(() => (task.value?.editing || []).find(e => e.kind === '
 const mode = ref(''), busy = ref(false), hints = ref([]), conflict = ref('')
 const checked = ref(new Set())
 const scrollTo = id => setTimeout(() => document.querySelector(`[data-tp="${id}"]`)?.scrollIntoView({ block: 'nearest' }), 30)
-function select(id) { sel.value = id; mode.value = ''; scrollTo(id) }
+function select(id) { const p = pageOf(x => x.tp_id === id); setQ({ sel: id, page: p > 1 ? String(p) : '' }); mode.value = ''; scrollTo(id) }
 function move(d) { const list = shown.value; if (!list.length) return; const i = list.findIndex(p => p.tp_id === sel.value); select(list[(i + d + list.length) % list.length].tp_id) }
 function fail(e, prefix = '') {
   if (e.status === 409) { conflict.value = e.message; session.note(`${prefix}冲突：${e.message}`, 'err') } else session.note(`${prefix}失败：${e.message}`, 'err')
@@ -305,6 +319,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
           </div>
           <div class="row">
             <TgSeg v-model="terminal" :items="terminalTabs" />
+            <span v-if="sharedInfo" class="tiny muted" title="PC 与 H5 相同的规则只保留一份，归「PC/H5 通用」；只有某一端才有的在 PC / H5 里，可按端各自审核、生成、导出">PC 与 H5 相同的 {{ sharedInfo.merged }} 条已合并为通用<template v-if="sharedInfo.pc_only || sharedInfo.h5_only">，按文字归到 PC 特有 {{ sharedInfo.pc_only }} 条 / H5 特有 {{ sharedInfo.h5_only }} 条</template></span>
             <select v-model="dim" class="select small"><option value="">全部维度</option><option v-for="d in [...new Set(points.map(p => p.dimension).filter(Boolean))]" :key="d" :value="d">{{ d }}</option></select>
           </div>
         </div>
@@ -315,11 +330,13 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
               <input type="checkbox" :checked="checked.has(p.tp_id)" @click.stop @change="toggleCheck(p.tp_id)" />
               <span class="st"></span><span class="id">{{ p.tp_id }}</span><span class="ttl" :title="p.point">{{ p.point }}</span>
               <span v-if="p.ai_review" class="badge purple" title="AI 评审意见">AI</span>
+              <span v-if="p.merged_from?.length" class="badge blue" title="PC 与 H5 两端相同，已合并为一条">两端</span>
               <span v-if="(p.source || 'ai') !== 'ai'" class="badge" :class="p.source === 'manual' ? 'green' : 'purple'">{{ sourceText(p.source) }}</span>
             </div>
           </template>
           <TgEmpty v-if="!groups.length" :title="filter === 'pending' ? '待审已清空' : '这一类为空'" hint="切到「全部」或调整端 / 模块筛选" />
         </div>
+        <TgPager compact auto :page="curPage" :size="pageSize" :total="pageTotal" @update:page="goPage" @update:size="v => { pageSize = v; goPage(1) }" />
       </template>
       <template v-if="tab === 'points'" #detail>
         <template v-if="cur">

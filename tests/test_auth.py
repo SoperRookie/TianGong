@@ -366,6 +366,9 @@ async def test_项目开放模式_所有人可见可建可改_删除仅管理员
     # 成员制（默认关闭开放模式）：非成员看不到、不能建项目
     assert [p["project"] for p in (await client.get("/api/v1/projects", headers=u1)).json()["projects"]] == []
     assert (await client.post("/api/v1/projects", headers=u1, json={"name": "u1建的"})).status_code == 403
+    # 能不能建项目、改项目看角色：给两人「产品线管理员」角色（含新建项目、编辑项目）
+    for u in ("u1", "u2"):
+        app.state.auth.set_role(u, "line_admin")
     settings.open_projects = True
     try:
         me = (await client.get("/api/v1/auth/me", headers=u1)).json()
@@ -375,7 +378,7 @@ async def test_项目开放模式_所有人可见可建可改_删除仅管理员
         # 普通用户可创建项目，另一位普通用户可修改它、可在其中录需求
         assert (await client.post("/api/v1/projects", headers=u1, json={"name": "u1建的"})).status_code == 200
         r = await client.put("/api/v1/projects/u1建的", headers=u2, json={"description": "u2 改的"})
-        assert r.status_code == 200 and r.json()["description"] == "u2 改的" and r.json()["my_role"] == "project_admin"
+        assert r.status_code == 200 and r.json()["description"] == "u2 改的" and r.json()["my_role"] == "line_admin"
         assert (await client.post("/api/v1/requirements", headers=u2,
                                   data={"project": "管理员建的", "title": "需求", "text": "原文"})).status_code == 200
         assert (await client.get("/api/v1/auth/users/lookup", headers=u2)).status_code == 200
@@ -416,7 +419,9 @@ async def test_按产品线模式_成员只见所属产品线项目_角色折算
         await client.post("/api/v1/projects", headers=admin, json={"name": "无产品线项目"})
         # 成员管理：不存在的用户 / 非法角色拒绝；非产品线管理员不能维护成员
         assert (await client.put("/api/v1/business-lines/棋牌/members/ghost", headers=admin, json={"role": "member"})).status_code == 400
-        assert (await client.put("/api/v1/business-lines/棋牌/members/lm", headers=admin, json={"role": "boss"})).status_code == 400
+        # 能做什么看全局角色：la 产品线管理员、lv 只读
+        app.state.auth.set_role("la", "line_admin")
+        app.state.auth.set_role("lv", "viewer")
         assert (await client.put("/api/v1/business-lines/棋牌/members/lm", headers=hdr["lm"], json={"role": "member"})).status_code == 403
         r = await client.put("/api/v1/business-lines/棋牌/members/la", headers=admin, json={"role": "line_admin"})
         assert r.status_code == 200 and r.json()["members"] == {"la": "line_admin"}
@@ -433,7 +438,7 @@ async def test_按产品线模式_成员只见所属产品线项目_角色折算
         # 角色折算：产品线管理员=项目管理员，成员=测试负责人，只读=只读；/auth/me 返回有效角色与产品线
         me = (await client.get("/api/v1/auth/me", headers=hdr["lm"])).json()
         assert me["access_mode"] == "line" and me["open_projects"] is False
-        assert me["projects"] == [{"project": "斗地主", "role": "test_lead", "status": "active"}]
+        assert me["projects"] == [{"project": "斗地主", "role": "member", "status": "active"}]
         assert me["business_lines"] == [{"business_line": "棋牌", "role": "member"}]
         assert (await client.post("/api/v1/requirements", headers=hdr["lm"],
                                   data={"project": "斗地主", "title": "需求", "text": "原文"})).status_code == 200
@@ -449,7 +454,7 @@ async def test_按产品线模式_成员只见所属产品线项目_角色折算
         # 项目成员身份与产品线角色取高者
         await client.put("/api/v1/projects/老虎机/members", headers=admin, json={"username": "lv", "role": "test_lead"})
         me = (await client.get("/api/v1/auth/me", headers=hdr["lv"])).json()
-        assert {p["project"]: p["role"] for p in me["projects"]} == {"斗地主": "viewer", "麻将": "viewer", "老虎机": "test_lead"}
+        assert {p["project"]: p["role"] for p in me["projects"]} == {"斗地主": "viewer", "麻将": "viewer", "老虎机": "viewer"}
         # 测试计划增删改查：成员可建可改，删除只有系统管理员（产品线管理员、创建人都不行）
         pid = (await client.post("/api/v1/plans", headers=hdr["lm"], json={"name": "冒烟", "project": "斗地主"})).json()["plan_id"]
         r = await client.put(f"/api/v1/plans/{pid}", headers=hdr["lm"],
@@ -533,3 +538,113 @@ async def test_两步验证强制全员绑定(client, auth_on):
     assert (await client.get("/api/v1/projects", headers=bob)).status_code == 200
     await client.put("/api/v1/auth/users/admin", headers=headers, json={"reset_totp": True})
     await client.delete("/api/v1/auth/users/bob", headers=headers)
+
+
+async def test_按项目成员模式_产品线成员同样可见线内全部项目_产品线清单按成员过滤_日志可查(client, auth_on):
+    admin = {"Authorization": f"Bearer {await _login(client)}"}
+    for u in ("pm", "px"):
+        await client.post("/api/v1/auth/users", headers=admin, json={"username": u, "password": "Pass1234!", "role": "member"})
+    hdr = {u: {"Authorization": f"Bearer {await _login(client, u, 'Pass1234!')}"} for u in ("pm", "px")}
+    assert (await client.get("/api/v1/auth/settings", headers=admin)).json()["access_mode"] == "member"
+    await client.post("/api/v1/business-lines", headers=admin, json={"name": "彩票"})
+    await client.post("/api/v1/business-lines", headers=admin, json={"name": "体育"})
+    await client.post("/api/v1/projects", headers=admin, json={"name": "时时彩", "business_line": "彩票"})
+    await client.post("/api/v1/projects", headers=admin, json={"name": "六合彩", "business_line": "彩票"})
+    await client.post("/api/v1/projects", headers=admin, json={"name": "足球", "business_line": "体育"})
+
+    async def projects(h):
+        return (await client.get("/api/v1/projects", headers=h)).json()
+
+    async def lines(h):
+        return sorted(l["name"] for l in (await client.get("/api/v1/business-lines", headers=h)).json()["business_lines"])
+
+    # 未加入：项目与产品线都看不到
+    assert (await projects(hdr["pm"]))["projects"] == [] and (await projects(hdr["pm"]))["business_lines"] == []
+    assert await lines(hdr["pm"]) == []
+    # 加入产品线：线内全部项目可见（含之后新建的），别的产品线仍不可见
+    assert (await client.put("/api/v1/business-lines/彩票/members/pm", headers=admin, json={"role": "member"})).status_code == 200
+    data = await projects(hdr["pm"])
+    assert sorted(p["project"] for p in data["projects"]) == ["六合彩", "时时彩"] and data["business_lines"] == ["彩票"]
+    assert await lines(hdr["pm"]) == ["彩票"]
+    assert (await client.get("/api/v1/projects/时时彩", headers=hdr["pm"])).status_code == 200
+    assert (await client.get("/api/v1/projects/足球", headers=hdr["pm"])).status_code in (403, 404)
+    await client.post("/api/v1/projects", headers=admin, json={"name": "快三", "business_line": "彩票"})
+    assert sorted(p["project"] for p in (await projects(hdr["pm"]))["projects"]) == ["六合彩", "快三", "时时彩"]
+    # 只有项目成员身份的用户：能看到该项目所属的产品线，看不到别的
+    await client.put("/api/v1/projects/足球/members", headers=admin, json={"username": "px", "role": "tester"})
+    assert await lines(hdr["px"]) == ["体育"]
+    # 操作日志：成员增删带明细；按项目筛选时该项目产品线的操作也列出，别的产品线不混入
+    await client.put("/api/v1/business-lines/彩票/members/pm", headers=admin, json={"role": "viewer"})
+    logs = (await client.get("/api/v1/audit?days=0&keyword=产品线", headers=admin)).json()["items"]
+    got = {(x["action"], x["target"], x["detail"]) for x in logs}
+    assert ("新建产品线", "彩票", "") in got
+    assert ("添加产品线成员", "彩票", "添加 pm") in got
+    scoped = (await client.get("/api/v1/audit?days=0&project=时时彩", headers=admin)).json()["items"]
+    assert {x["target"] for x in scoped if x["path"].startswith("/api/v1/business-lines")} == {"彩票"}
+    assert any(x["action"] == "添加产品线成员" for x in scoped)
+    # 移除后不可见
+    assert (await client.delete("/api/v1/business-lines/彩票/members/pm", headers=admin)).status_code == 200
+    assert (await projects(hdr["pm"]))["projects"] == [] and await lines(hdr["pm"]) == []
+
+
+async def test_自定义角色_分级勾选权限_全局生效_防越权(client, auth_on):
+    admin = {"Authorization": f"Bearer {await _login(client)}"}
+    data = (await client.get("/api/v1/roles", headers=admin)).json()
+    preset = {r["key"]: r for r in data["roles"]}
+    assert {"admin", "line_admin", "project_admin", "member", "tester", "viewer"} <= set(preset)
+    assert preset["admin"]["locked"] and preset["admin"]["level"] == "platform" and data["levels"]["line"] == "产品线级"
+    levels = {i["key"]: i["level"] for g in data["groups"] for i in g["items"]}
+    assert levels["sys.users"] == "platform" and levels["line.manage"] == "line" and levels["project.members"] == "project" and levels["case.edit"] == "normal"
+    # 系统管理员角色不可改不可删
+    assert (await client.put("/api/v1/roles/admin", headers=admin, json={"permissions": []})).status_code == 400
+    assert (await client.delete("/api/v1/roles/admin", headers=admin)).status_code == 400
+    # 级别限定可勾选的层：普通级不能勾项目管理 / 系统管理
+    r = await client.post("/api/v1/roles", headers=admin, json={"name": "外包", "level": "normal", "permissions": ["case.view", "project.members"]})
+    assert r.status_code == 400 and "项目级" in r.json()["detail"]
+    assert (await client.post("/api/v1/roles", headers=admin, json={"name": "外包", "level": "nope"})).status_code == 400
+    assert (await client.post("/api/v1/roles", headers=admin, json={"name": "外包", "permissions": ["no.such"]})).status_code == 400
+    r = await client.post("/api/v1/roles", headers=admin, json={
+        "name": "外包测试", "level": "normal", "description": "只写用例",
+        "permissions": ["project.view", "requirement.view", "case.view", "case.edit"]})
+    assert r.status_code == 200
+    key = r.json()["key"]
+    assert (await client.post("/api/v1/roles", headers=admin, json={"name": "外包测试"})).status_code == 400   # 重名
+    # 建用户时选自定义角色；不存在的角色拒绝
+    assert (await client.post("/api/v1/auth/users", headers=admin, json={"username": "w1", "password": "Pass1234!", "role": "nope"})).status_code == 400
+    assert (await client.post("/api/v1/auth/users", headers=admin, json={"username": "w1", "password": "Pass1234!", "role": key})).status_code == 200
+    await client.post("/api/v1/projects", headers=admin, json={"name": "外包项目"})
+    await client.put("/api/v1/projects/外包项目/members", headers=admin, json={"username": "w1"})
+    w1 = {"Authorization": f"Bearer {await _login(client, 'w1', 'Pass1234!')}"}
+    me = (await client.get("/api/v1/auth/me", headers=w1)).json()
+    assert me["role_name"] == "外包测试" and me["permissions"] == ["case.edit", "case.view", "project.view", "requirement.view"]
+    # 勾了的能做，没勾的 403 并说明缺哪项
+    assert (await client.post("/api/v1/projects/外包项目/manual-task", headers=w1, json={"title": "手工"})).status_code == 200
+    r = await client.post("/api/v1/requirements", headers=w1, data={"project": "外包项目", "title": "需求", "text": "原文"})
+    assert r.status_code == 403 and "外包测试" in r.json()["detail"] and "需求" in r.json()["detail"]
+    assert (await client.get("/api/v1/roles", headers=w1)).status_code == 403
+    # 改角色权限立即生效（不用重新登录）
+    r = await client.put(f"/api/v1/roles/{key}", headers=admin, json={
+        "permissions": ["project.view", "requirement.view", "requirement.edit", "case.view", "case.edit"]})
+    assert r.status_code == 200 and r.json()["users"] == 1
+    assert (await client.post("/api/v1/requirements", headers=w1, data={"project": "外包项目", "title": "需求", "text": "原文"})).status_code == 200
+    # 有人在用的角色不能删
+    assert (await client.delete(f"/api/v1/roles/{key}", headers=admin)).status_code == 400
+    # 平台级角色：不是任何项目 / 产品线的成员也能看到全部项目；带「用户管理」的可以管用户，但不能越权
+    r = await client.post("/api/v1/roles", headers=admin, json={
+        "name": "运维", "level": "platform", "permissions": ["project.view", "sys.users", "sys.roles"]})
+    ops_key = r.json()["key"]
+    await client.post("/api/v1/auth/users", headers=admin, json={"username": "ops", "password": "Pass1234!", "role": ops_key})
+    ops = {"Authorization": f"Bearer {await _login(client, 'ops', 'Pass1234!')}"}
+    assert "外包项目" in [p["project"] for p in (await client.get("/api/v1/projects", headers=ops)).json()["projects"]]
+    assert (await client.get("/api/v1/auth/users", headers=ops)).status_code == 200
+    assert (await client.put("/api/v1/auth/users/w1", headers=ops, json={"role": "admin"})).status_code == 403       # 不能授予超出自己的角色
+    assert (await client.put("/api/v1/auth/users/admin", headers=ops, json={"status": "disabled"})).status_code == 403  # 不能动系统管理员
+    assert (await client.put(f"/api/v1/roles/{ops_key}", headers=ops, json={"permissions": ["sys.models"]})).status_code == 403
+    assert (await client.get("/api/v1/models/config", headers=ops)).status_code == 403
+    assert (await client.put("/api/v1/auth/users/w1", headers=ops, json={"role": "viewer"})).status_code == 403   # viewer 含 ops 没有的查看权限
+    # 换走用户后可删
+    assert (await client.put("/api/v1/auth/users/w1", headers=admin, json={"role": "viewer"})).status_code == 200
+    assert (await client.delete(f"/api/v1/roles/{key}", headers=admin)).status_code == 200
+    logs = {(x["action"], x["detail"]) for x in (await client.get("/api/v1/audit?days=0&keyword=角色", headers=admin)).json()["items"]}
+    assert ("新建角色", "外包测试（normal，4 项权限）") in logs and ("删除角色", "外包测试") in logs
+    assert any(a == "修改角色权限" and "勾选 新增 / 编辑 / 上传 / 审核整理稿" in d for a, d in logs)

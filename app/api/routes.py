@@ -109,47 +109,66 @@ def _is_admin(request: Request) -> bool:
     return _current_user(request)["role"] == "admin"
 
 
-# 产品线角色 → 项目角色：产品线管理员视同项目管理员，成员视同测试负责人，只读视同只读
-_LINE_ROLE_TO_PROJECT = {"line_admin": "project_admin", "member": "test_lead", "viewer": "viewer"}
-_ROLE_RANK = {"viewer": 0, "tester": 1, "test_lead": 2, "project_admin": 3}
+def _perms(request: Request) -> frozenset[str]:
+    """当前用户角色勾选的功能权限（系统管理员 = 全部）。每个请求只算一次。"""
+    cached = getattr(request.state, "_perms", None)
+    if cached is None:
+        from app.permissions import ALL_ACTIONS
+
+        role = _current_user(request)["role"]
+        cached = ALL_ACTIONS if role == "admin" else request.app.state.roles.permissions(role)
+        request.state._perms = cached
+    return cached
+
+
+def _has_perm(request: Request, action: str) -> bool:
+    from app.permissions import ALL_ACTIONS
+
+    if action not in ALL_ACTIONS:
+        raise ValueError(f"未知权限动作: {action}")
+    return action in _perms(request)
+
+
+def _no_perm(request: Request, action: str) -> HTTPException:
+    from app.permissions import ACTION_TITLES
+
+    role = _current_user(request)["role"]
+    return HTTPException(status_code=403, detail=f"当前角色「{request.app.state.roles.name_of(role)}」没有「{ACTION_TITLES[action]}」权限")
+
+
+def _require_perm(request: Request, action: str) -> dict:
+    """功能权限校验：当前用户的角色没勾这项 → 403。返回当前用户。"""
+    if not _has_perm(request, action):
+        raise _no_perm(request, action)
+    return _current_user(request)
 
 
 def _access_mode(request: Request) -> str:
-    """数据可见范围：open 全员可见 / line 按产品线成员 / member 按项目成员。页面设置优先，否则沿用环境变量。"""
+    """数据可见范围：open 全员可见全部项目；line / member 按产品线成员与项目成员（两者现在口径相同，保留两个值只为兼容已存的设置）。
+    页面设置优先，否则沿用环境变量。能做什么一律由角色的功能权限决定，与本模式无关。"""
     mode = request.app.state.auth.access_mode()
     if mode:
         return mode
     return "open" if get_settings().open_projects else "member"
 
 
-def _line_role_for_project(request: Request, project: str | None) -> str | None:
-    """按产品线模式：用户在项目所属产品线中的角色折算成项目角色。"""
-    entity = request.app.state.projects.get(project) if project else None
-    line = (entity or {}).get("business_line") or ""
-    if not line:
-        return None
-    role = request.app.state.business_lines.role_in_line(line, _operator(request))
-    return _LINE_ROLE_TO_PROJECT.get(role or "")
+def _sees_all(request: Request) -> bool:
+    """数据范围不受成员关系限制：系统管理员、平台级角色、开放模式。"""
+    return (_is_admin(request) or _access_mode(request) == "open"
+            or request.app.state.roles.level_of(_current_user(request)["role"]) == "platform")
 
 
-def _project_role(request: Request, project: str | None) -> str | None:
-    if _is_admin(request):
-        return "project_admin"
-    mode = _access_mode(request)
-    if mode == "open":
-        # 开放模式：所有登录用户视同项目管理员（删除另行限制为系统管理员）
-        return "project_admin"
-    direct = request.app.state.projects.role_of(project, _operator(request))
-    if mode == "line":
-        via_line = _line_role_for_project(request, project)
-        candidates = [r for r in (direct, via_line) if r]
-        return max(candidates, key=lambda r: _ROLE_RANK.get(r, 0)) if candidates else None
-    return direct
+def _can(request: Request, project: str | None, action: str) -> bool:
+    """当前用户能否在该项目上做这个动作：项目可见 + 角色有此权限。"""
+    if not project or not _has_perm(request, action):
+        return False
+    visible = _visible_projects(request)
+    return visible is None or project in visible
 
 
 def _require_project(request: Request, project: str | None, action: str) -> dict | None:
     """校验当前用户对项目的动作权限；返回项目实体（未指定项目返回 None）。"""
-    from app.permissions import is_write_action, role_allows
+    from app.permissions import is_write_action
     from app.reports import UNASSIGNED
 
     if not project or project == UNASSIGNED:
@@ -162,27 +181,23 @@ def _require_project(request: Request, project: str | None, action: str) -> dict
         if _is_admin(request):
             return None  # 管理员访问尚未注册的历史项目名：按遗留数据放行
         raise HTTPException(status_code=403, detail="无权访问该项目")
-    role = _project_role(request, project)
-    if role is None:
+    visible = _visible_projects(request)
+    if visible is not None and project not in visible:
         raise HTTPException(status_code=403, detail="无权访问该项目")
-    if not role_allows(role, action):
-        raise HTTPException(status_code=403, detail=f"当前项目角色「{_role_label(role)}」无此权限")
+    if not _has_perm(request, action):
+        raise _no_perm(request, action)
     if entity["status"] == "archived" and is_write_action(action):
         raise HTTPException(status_code=409, detail="项目已归档，恢复后才能修改")
     return entity
 
 
 def _require_delete(request: Request) -> None:
-    """项目内数据（需求 / 测试点 / 用例 / 计划 / 版本 / 模块 / 知识 / 依赖）的删除仅系统管理员（2026-09-27 决策）。
-    仅在旧的「项目成员制」下沿用项目角色矩阵。"""
-    if _access_mode(request) != "member" and not _is_admin(request):
-        raise HTTPException(status_code=403, detail="删除操作仅系统管理员可执行")
+    """项目内数据（需求 / 测试点 / 用例 / 计划 / 版本 / 模块 / 知识 / 依赖）的删除：角色须勾选「删除项目内数据」。"""
+    _require_perm(request, "data.delete")
 
 
-def _role_label(role: str) -> str:
-    from app.permissions import PROJECT_ROLES
-
-    return PROJECT_ROLES.get(role, role)
+def _role_label(request: Request, role: str | None) -> str:
+    return request.app.state.roles.name_of(role) if role else ""
 
 
 def _visible_projects(request: Request) -> set[str] | None:
@@ -190,17 +205,30 @@ def _visible_projects(request: Request) -> set[str] | None:
     cached = getattr(request.state, "_visible", ...)
     if cached is not ...:
         return cached
-    mode = _access_mode(request)
-    if _is_admin(request) or mode == "open":
+    if _sees_all(request):
         visible = None
     else:
         me = _operator(request)
         visible = {p["project"] for p in request.app.state.projects.projects_of(me)}
-        if mode == "line":
-            lines = {l["business_line"] for l in request.app.state.business_lines.lines_of(me)}
+        # 产品线成员：线内全部项目可见（按产品线 / 按项目成员两种模式都生效）
+        lines = {l["business_line"] for l in request.app.state.business_lines.lines_of(me)}
+        if lines:
             visible |= {p["name"] for p in request.app.state.projects.list() if p.get("business_line") in lines}
     request.state._visible = visible
     return visible
+
+
+def _visible_lines(request: Request) -> set[str] | None:
+    """当前用户可见的产品线名集合；None 表示不限（系统管理员 / 开放模式）。
+    可见 = 自己是成员的产品线 ∪ 可见项目所属的产品线。"""
+    visible = _visible_projects(request)
+    if visible is None:
+        return None
+    lines = {l["business_line"] for l in request.app.state.business_lines.lines_of(_operator(request))}
+    lines |= {p.get("business_line") for p in request.app.state.projects.list() if p["name"] in visible}
+    lines.discard("")
+    lines.discard(None)
+    return lines
 
 
 def _line_projects(request: Request, business_line: str | None) -> set[str] | None:
@@ -368,7 +396,7 @@ async def update_auth_settings(request: Request, body: AuthSettingsBody) -> dict
     """更新安全设置（管理员）：关闭两步验证后全平台登录不再校验动态码，也不可新绑定；
     已绑定用户的密钥保留，重新开启后继续生效。totp_required=true 为强制全员绑定：未绑定的账号
     （包括操作人自己）下一次请求起只能先绑定验证器，绑定前其余接口返回 403 must_bind_totp。"""
-    _require_admin(request)
+    _require_perm(request, "sys.settings")
     if body.totp_enabled is not None:
         request.app.state.auth.set_totp_policy(body.totp_enabled)
         logger.info("两步验证功能总开关：{}", "开启" if body.totp_enabled else "关闭")
@@ -408,7 +436,7 @@ def _ip_whitelist_view(request: Request) -> dict:
 @router.get("/api/v1/auth/ip-whitelist")
 async def get_ip_whitelist(request: Request) -> dict:
     """登录 IP 白名单（管理员）：开关、名单与当前请求的来源 IP。开启后只有名单内 IP 能登录。"""
-    _require_admin(request)
+    _require_perm(request, "sys.settings")
     return _ip_whitelist_view(request)
 
 
@@ -417,7 +445,7 @@ async def update_ip_whitelist(request: Request, body: IpWhitelistBody) -> dict:
     """整体保存开关与名单（管理员）。开启状态下操作人当前 IP 必须在名单里，否则 400，避免把自己锁在外面。"""
     from app.auth import AuthError
 
-    user = _require_admin(request)
+    user = _require_perm(request, "sys.settings")
     try:
         request.app.state.auth.set_ip_whitelist(
             enabled=body.enabled,
@@ -490,21 +518,14 @@ async def auth_logout(request: Request) -> dict:
 
 
 def _with_memberships(request: Request, user: dict) -> dict:
-    """用户信息附加：所属项目与项目角色（3.4）、收藏/最近访问（3.2）。"""
+    """用户信息附加：可见项目、角色名称 / 级别 / 功能权限（前端显隐与后端同口径）、收藏 / 最近访问。"""
     mode = _access_mode(request)
-    if user["role"] == "admin":
-        projects = [{"project": p["name"], "role": "project_admin", "status": p["status"]}
-                    for p in request.app.state.projects.list()]
-    else:
-        # 有效角色：项目成员角色与产品线角色折算后取高者（前端显隐与后端 _project_role 同口径）
-        visible = _visible_projects(request)
-        projects = []
-        for p in request.app.state.projects.list():
-            if visible is not None and p["name"] not in visible:
-                continue
-            role = _project_role(request, p["name"])
-            if role:
-                projects.append({"project": p["name"], "role": role, "status": p["status"]})
+    roles = request.app.state.roles
+    visible = _visible_projects(request)
+    projects = [{"project": p["name"], "role": user["role"], "status": p["status"]}
+                for p in request.app.state.projects.list() if visible is None or p["name"] in visible]
+    user = {**user, "role_name": roles.name_of(user["role"]), "role_level": roles.level_of(user["role"]),
+            "permissions": sorted(_perms(request)), "sees_all": visible is None}
     return {**user, "projects": projects, "prefs": request.app.state.user_prefs.get(user["username"]),
             "open_projects": mode == "open", "access_mode": mode,
             "business_lines": request.app.state.business_lines.lines_of(user["username"])}
@@ -575,14 +596,18 @@ async def auth_list_users(
     keyword 匹配用户名 / 姓名 / 邮箱 / 手机 / 所属项目；role / status / project 精确筛选；totp=on/off 按两步验证筛；
     role_counts / status_counts / projects 按全集统计（不随筛选变化）；page 为 0 时返回全部（兼容内部调用）。
     """
-    _require_admin(request)
+    _require_perm(request, "sys.users")
     if totp and totp not in ("on", "off"):
         raise HTTPException(status_code=400, detail="totp 仅支持 on / off")
     pstore = request.app.state.projects
     users = request.app.state.auth.list_users()
     for u in users:
         u["projects"] = pstore.projects_of(u["username"])
-    role_counts = {r: sum(1 for u in users if u.get("role") == r) for r in ("admin", "member")}
+        u["lines"] = [l["business_line"] for l in request.app.state.business_lines.lines_of(u["username"])]
+    roles = request.app.state.roles
+    for u in users:
+        u["role_name"], u["role_level"] = roles.name_of(u.get("role")), roles.level_of(u.get("role"))
+    role_counts = {r["key"]: sum(1 for u in users if u.get("role") == r["key"]) for r in roles.list()}
     status_counts = {st: sum(1 for u in users if u.get("status", "active") == st) for st in ("active", "disabled")}
     projects = sorted({p["project"] for u in users for p in u["projects"]})
     kw = keyword.strip().lower()
@@ -611,11 +636,8 @@ async def auth_list_users(
 @router.get("/api/v1/auth/users/lookup")
 async def auth_lookup_users(request: Request) -> dict:
     """成员添加时的用户名联想：系统管理员或任一项目的项目管理员可用，只返回正常状态用户的用户名与姓名。"""
-    user = _current_user(request)
-    if user["role"] != "admin" and _access_mode(request) == "member" and not any(
-        p.get("role") == "project_admin" for p in request.app.state.projects.projects_of(user["username"])
-    ):
-        raise HTTPException(status_code=403, detail="仅项目管理员可查询用户列表")
+    if not any(_has_perm(request, a) for a in ("project.members", "line.manage", "plan.assign", "sys.users")):
+        raise HTTPException(status_code=403, detail="当前角色没有成员管理权限，不能查询用户列表")
     users = [{"username": u["username"], "name": u.get("name", "")}
              for u in request.app.state.auth.list_users() if u.get("status", "active") == "active"]
     return {"users": users}
@@ -625,7 +647,8 @@ async def auth_lookup_users(request: Request) -> dict:
 async def auth_add_user(request: Request, body: UserBody) -> dict:
     from app.auth import AuthError
 
-    _require_admin(request)
+    _require_perm(request, "sys.users")
+    _guard_role_grant(request, body.role)
     try:
         return request.app.state.auth.add_user(
             body.username, body.password, body.role,
@@ -633,6 +656,17 @@ async def auth_add_user(request: Request, body: UserBody) -> dict:
         )
     except AuthError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+def _guard_role_grant(request: Request, role: str | None, target: str | None = None) -> None:
+    """防越权：非系统管理员不能动系统管理员账号，也不能把人设成权限超出自己的角色。"""
+    if _is_admin(request):
+        return
+    auth, roles = request.app.state.auth, request.app.state.roles
+    if target and auth.exists(target) and auth.public_user(target).get("role") == "admin":
+        raise HTTPException(status_code=403, detail="只有系统管理员可以修改系统管理员账号")
+    if role and not roles.permissions(role) <= _perms(request):
+        raise HTTPException(status_code=403, detail=f"不能授予权限超出自己的角色「{roles.name_of(role)}」")
 
 
 class UserUpdateBody(BaseModel):
@@ -651,7 +685,8 @@ async def auth_update_user(request: Request, username: str, body: UserUpdateBody
     """管理员管理用户（重置密码 / 修改角色 / 重置两步验证）。"""
     from app.auth import AuthError
 
-    operator = _require_admin(request)
+    operator = _require_perm(request, "sys.users")
+    _guard_role_grant(request, body.role, target=username)
     fields = body.model_dump(exclude_none=True)
     fields.pop("reset_totp", None)
     if not fields and not body.reset_totp:
@@ -663,7 +698,7 @@ async def auth_update_user(request: Request, username: str, body: UserUpdateBody
     except AuthError as e:
         raise HTTPException(status_code=400, detail=str(e))
     request.state.audit_detail = "；".join(x for x in [
-        f"角色→{body.role}" if body.role else "", f"状态→{body.status}" if body.status else "",
+        f"角色→{_role_label(request, body.role)}" if body.role else "", f"状态→{body.status}" if body.status else "",
         "重置密码" if body.new_password else "", "重置两步验证" if body.reset_totp else "",
         "修改资料" if any(k in fields for k in ("name", "email", "phone", "avatar")) else ""] if x)
     logger.info("管理员更新用户 {}：角色={} 状态={} 重置密码={} 重置两步验证={} 资料字段={}",
@@ -679,10 +714,8 @@ async def auth_delete_user(request: Request, username: str) -> dict:
 
     from app.projects import ProjectError
 
-    operator = _require_admin(request)
-    blocked = request.app.state.projects.sole_admin_projects(username)
-    if blocked:
-        raise HTTPException(status_code=400, detail=f"{username} 是项目 {', '.join(blocked)} 的唯一项目管理员，请先指定其他项目管理员")
+    operator = _require_perm(request, "sys.users")
+    _guard_role_grant(request, None, target=username)
     try:
         request.app.state.auth.delete_user(username, operator=operator["username"])
     except AuthError as e:
@@ -692,6 +725,114 @@ async def auth_delete_user(request: Request, username: str) -> dict:
     except ProjectError as e:  # 前置已校验，双保险
         raise HTTPException(status_code=400, detail=str(e))
     return {"deleted": username}
+
+
+# ---- 角色与权限：角色 = 名称 + 级别 + 勾选的功能权限 ----
+
+
+class RoleBody(BaseModel):
+    name: str | None = None
+    level: str | None = None          # platform / line / project / normal
+    description: str | None = None
+    permissions: list[str] | None = None
+
+
+def _role_view(request: Request, role: dict, counts: dict[str, int]) -> dict:
+    from app.permissions import ADMIN_ROLE, LEVELS
+
+    roles = request.app.state.roles
+    level = roles.level_of(role["key"])
+    return {**role, "level": level, "level_label": LEVELS[level], "permissions": sorted(roles.permissions(role["key"])),
+            "locked": role["key"] == ADMIN_ROLE, "users": counts.get(role["key"], 0)}
+
+
+@router.get("/api/v1/roles")
+async def list_roles(request: Request) -> dict:
+    """角色清单 + 可勾选的权限分组（每项带所在层：勾选它至少需要的角色级别）。"""
+    from app.permissions import LEVELS, PERMISSION_GROUPS, action_level
+
+    if not (_has_perm(request, "sys.roles") or _has_perm(request, "sys.users")):
+        raise _no_perm(request, "sys.roles")
+    counts: dict[str, int] = {}
+    for u in request.app.state.auth.list_users():
+        counts[u["role"]] = counts.get(u["role"], 0) + 1
+    groups = [{"key": g["key"], "label": g["label"],
+               "items": [{"key": k, "label": label, "level": action_level(k)} for k, label in g["items"]]}
+              for g in PERMISSION_GROUPS]
+    return {"roles": [_role_view(request, r, counts) for r in request.app.state.roles.list()],
+            "groups": groups, "levels": LEVELS, "my_permissions": sorted(_perms(request))}
+
+
+def _guard_role_edit(request: Request, permissions: list[str] | None) -> None:
+    if permissions is not None and not _is_admin(request) and not set(permissions) <= _perms(request):
+        raise HTTPException(status_code=403, detail="不能给角色勾选自己没有的权限")
+
+
+@router.post("/api/v1/roles")
+async def create_role(request: Request, body: RoleBody) -> dict:
+    from app.roles import RoleError
+
+    _require_perm(request, "sys.roles")
+    _guard_role_edit(request, body.permissions or [])
+    try:
+        role = request.app.state.roles.create(body.name or "", body.description or "", body.permissions or [],
+                                              level=body.level or "normal", operator=_operator(request))
+    except RoleError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    request.state.audit_target = role["key"]
+    request.state.audit_detail = f"{role['name']}（{role['level']}，{len(role['permissions'])} 项权限）"
+    return _role_view(request, role, {})
+
+
+@router.put("/api/v1/roles/{key}")
+async def update_role(request: Request, key: str, body: RoleBody) -> dict:
+    from app.roles import RoleError
+
+    _require_perm(request, "sys.roles")
+    _guard_role_edit(request, body.permissions)
+    roles = request.app.state.roles
+    before = roles.get(key)
+    if before is None:
+        raise HTTPException(status_code=404, detail=f"角色不存在: {key}")
+    if not _is_admin(request) and not roles.permissions(key) <= _perms(request):
+        raise HTTPException(status_code=403, detail="不能修改权限超出自己的角色")
+    try:
+        role = roles.update(key, name=body.name, description=body.description, permissions=body.permissions,
+                            level=body.level, operator=_operator(request))
+    except RoleError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    from app.permissions import ACTION_LABELS
+
+    old, new = set(before.get("permissions") or []), set(role["permissions"])
+    added, removed = sorted(new - old), sorted(old - new)
+    request.state.audit_detail = "；".join(x for x in [
+        role["name"],
+        "勾选 " + "、".join(ACTION_LABELS.get(a, a) for a in added) if added else "",
+        "取消 " + "、".join(ACTION_LABELS.get(a, a) for a in removed) if removed else ""] if x)
+    counts = {key: sum(1 for u in request.app.state.auth.list_users() if u["role"] == key)}
+    return _role_view(request, role, counts)
+
+
+@router.delete("/api/v1/roles/{key}")
+async def delete_role(request: Request, key: str) -> dict:
+    from app.roles import RoleError
+
+    _require_perm(request, "sys.roles")
+    roles = request.app.state.roles
+    role = roles.get(key)
+    if role is None:
+        raise HTTPException(status_code=404, detail=f"角色不存在: {key}")
+    using = [u["username"] for u in request.app.state.auth.list_users() if u["role"] == key]
+    if using:
+        raise HTTPException(status_code=400, detail=f"还有 {len(using)} 个用户在用这个角色（{'、'.join(using[:5])}），请先给他们换角色")
+    if not _is_admin(request) and not roles.permissions(key) <= _perms(request):
+        raise HTTPException(status_code=403, detail="不能删除权限超出自己的角色")
+    try:
+        roles.delete(key)
+    except RoleError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    request.state.audit_detail = role["name"]
+    return {"deleted": key}
 
 
 # ---- 模型接入配置（F-1-x 管理界面）----
@@ -708,7 +849,7 @@ async def list_models(request: Request) -> dict:
 @router.get("/api/v1/models/config")
 async def get_models_config(request: Request) -> dict:
     """完整模型接入配置（管理员）：含 base_url / 密钥环境变量名 / 降级链路，不含密钥值。"""
-    _require_admin(request)
+    _require_perm(request, "sys.models")
     registry = request.app.state.registry
     import os
 
@@ -742,7 +883,7 @@ async def update_models_config(request: Request, body: ModelsConfigBody) -> dict
     from app.llm.registry import ModelRegistry
     from app.llm.schemas import ModelConfig
 
-    _require_admin(request)
+    _require_perm(request, "sys.models")
     try:
         models = [ModelConfig.model_validate(m) for m in body.models]
         registry = ModelRegistry(
@@ -796,7 +937,7 @@ class ModelTestBody(BaseModel):
 async def test_model(request: Request, body: ModelTestBody) -> dict:
     _ai_ctx(request, purpose="模型连通性测试")
     """连通性测试（管理员）：向指定模型发送一次最小请求，返回耗时与结果。"""
-    _require_admin(request)
+    _require_perm(request, "sys.models")
     try:
         cfg = request.app.state.registry.get(body.name)
     except UnknownModelError as e:
@@ -941,10 +1082,7 @@ async def preview_parse(
     """解析结果预览（F-2-7）：返回结构化解析结果供确认修正，修正后以 text 提交创建任务。"""
     from app.parsers.chunking import split_text
 
-    if not _is_admin(request) and not any(
-        can(request, p["project"], "point.ai") for p in request.app.state.projects.projects_of(_operator(request))
-    ):
-        raise HTTPException(status_code=403, detail="解析预览需要至少一个项目的 AI 生成权限")
+    _require_perm(request, "point.ai")
     _ai_ctx(request, purpose="解析预览")
     settings = get_settings()
     import shutil
@@ -980,7 +1118,7 @@ async def upload_template(
     file: UploadFile = File(...),
     name: str | None = Form(default=None),
 ) -> dict:
-    _require_admin(request)
+    _require_perm(request, "sys.templates")
     """上传模板并自动识别字段结构（F-4-1）；返回识别草稿供确认调整（F-4-3）。"""
     settings = get_settings()
     content = await file.read()
@@ -1014,7 +1152,7 @@ async def get_template(request: Request, template_id: str) -> dict:
 @router.put("/api/v1/templates/{template_id}")
 async def update_template(request: Request, template_id: str, body: CustomTemplate) -> dict:
     """字段映射确认与调整（F-4-3）：整体覆盖模板定义。"""
-    _require_admin(request)
+    _require_perm(request, "sys.templates")
     store = request.app.state.templates
     if store.get(template_id) is None:
         raise HTTPException(status_code=404, detail=f"模板不存在: {template_id}")
@@ -1024,7 +1162,7 @@ async def update_template(request: Request, template_id: str, body: CustomTempla
 
 @router.delete("/api/v1/templates/{template_id}")
 async def delete_template(request: Request, template_id: str) -> dict:
-    _require_admin(request)
+    _require_perm(request, "sys.templates")
     try:
         existed = request.app.state.templates.delete(template_id)
     except ValueError as e:
@@ -1036,7 +1174,7 @@ async def delete_template(request: Request, template_id: str) -> dict:
 
 @router.post("/api/v1/templates/{template_id}/default")
 async def set_default_template(request: Request, template_id: str) -> dict:
-    _require_admin(request)
+    _require_perm(request, "sys.templates")
     try:
         request.app.state.templates.set_default(template_id)
     except KeyError as e:
@@ -1209,9 +1347,10 @@ async def _run_point_quality_checks(app, task_id: str, requirement: str, model: 
             logger.info("测试点独立评审：{} 条标上意见", n)
         except Exception as e:
             logger.warning("测试点独立评审故障，跳过（不阻塞主链路）：{}", e)
-    from app.terminals import fill_point_terminals
+    from app.terminals import fill_point_terminals, share_client_points
 
     fill_point_terminals(record.analysis)   # 查漏 / 组合新增的点按模块归端
+    share_client_points(record.analysis)    # 新增的点里 PC / H5 相同的并入通用（幂等，审过的不动）
     store.save(record)
 
 
@@ -1243,7 +1382,7 @@ async def list_memories(
 @router.post("/api/v1/memories")
 async def create_memory(request: Request, body: MemoryBody) -> dict:
     """手工维护记忆（仅管理员；member 的记忆由使用习惯自动沉淀）。"""
-    _require_admin(request)
+    _require_perm(request, "sys.learning")
     try:
         entry = request.app.state.memory.add(body.content, scope=body.scope, project=body.project)
     except ValueError as e:
@@ -1254,7 +1393,7 @@ async def create_memory(request: Request, body: MemoryBody) -> dict:
 @router.put("/api/v1/memories/{memory_id}")
 async def update_memory(request: Request, memory_id: str, body: MemoryUpdateBody) -> dict:
     """记忆纠错（F-8-6，仅管理员）：直接改写记忆内容。"""
-    _require_admin(request)
+    _require_perm(request, "sys.learning")
     try:
         entry = request.app.state.memory.update(memory_id, body.content)
     except ValueError as e:
@@ -1266,7 +1405,7 @@ async def update_memory(request: Request, memory_id: str, body: MemoryUpdateBody
 
 @router.delete("/api/v1/memories/{memory_id}")
 async def delete_memory(request: Request, memory_id: str) -> dict:
-    _require_admin(request)
+    _require_perm(request, "sys.learning")
     if not request.app.state.memory.delete(memory_id):
         raise HTTPException(status_code=404, detail=f"记忆不存在: {memory_id}")
     return {"deleted": memory_id}
@@ -1277,7 +1416,7 @@ async def clear_memories(
     request: Request, scope: str | None = None, project: str | None = None
 ) -> dict:
     """一键清空（F-8-6，仅管理员），可按维度/项目过滤。"""
-    _require_admin(request)
+    _require_perm(request, "sys.learning")
     return {"cleared": request.app.state.memory.clear(scope, project)}
 
 
@@ -1300,7 +1439,7 @@ def _knowledge_scope(request: Request, level: str, project: str, module: str) ->
     if level not in LEVELS:
         raise HTTPException(status_code=400, detail=f"未知知识层级: {level}（可用 {'/'.join(LEVELS)}）")
     if level == "public":
-        _require_admin(request)
+        _require_perm(request, "sys.knowledge")
         return PUBLIC_SPACE, "public", ""
     project = (project or "").strip()
     if not project:
@@ -1461,7 +1600,7 @@ async def delete_knowledge_doc(request: Request, doc_id: str) -> dict:
     if doc is None:
         raise HTTPException(status_code=404, detail=f"知识文档不存在: {doc_id}")
     if doc.level == "public" or doc.space in ("public", "default"):
-        _require_admin(request)
+        _require_perm(request, "sys.knowledge")
     else:
         _require_project(request, doc.space, "knowledge.manage")
         _require_delete(request)
@@ -1665,6 +1804,13 @@ async def _launch_task(
             # 测试点归端：模块名按整理稿章节对回端（H5 / 游戏后台管理 / 商户后台），对不上按关键词；端到端场景点固定「端到端」
             analysis_data["terminal_rules"] = {"sections": section_terms, "titles": list(task_context.get("requirement_titles") or [])}
             fill_point_terminals(analysis_data)
+            # PC 与 H5 大体相同：相同的测试点只留一份归「PC/H5 通用」，各端特有的留在各自的端（之后按端各自审核、生成、导出）
+            from app.terminals import share_client_points
+
+            shared = share_client_points(analysis_data)
+            if shared and (shared["merged"] or shared["pc_only"] or shared["h5_only"]):
+                logger.info("任务 {} PC / H5 通用拆分：两端相同合并 {} 条，PC 特有 {} 条，H5 特有 {} 条",
+                            task_id, shared["merged"], shared["pc_only"], shared["h5_only"])
             record = prior or TaskRecord(task_id=task_id)
             record.created_by = record.created_by or _operator(request)
             record.status = "awaiting_confirmation"
@@ -4406,7 +4552,7 @@ async def delete_plan(request: Request, plan_id: str) -> dict:
     from app.plans import PlanError
 
     plan = _plan(request, plan_id, "plan.view")
-    _require_admin(request)  # 测试计划删除仅系统管理员（2026-10-06 决策）
+    _require_perm(request, "data.delete")  # 测试计划删除仅系统管理员（2026-10-06 决策）
     try:
         request.app.state.plans.delete(plan_id)
     except PlanError as e:
@@ -4604,21 +4750,22 @@ class PlanAssignBody(BaseModel):
 
 
 def _plan_assignees(request: Request, plan: dict) -> list[dict]:
-    """可被分配的执行人：计划所属项目的正常状态成员 + 系统管理员（附姓名与项目角色）。"""
-    from app.permissions import PROJECT_ROLES
-
-    auth = request.app.state.auth
+    """可被分配的执行人：能看到计划所属项目、角色有「执行并记录结果」权限的正常状态用户（附姓名与角色）。"""
+    auth, roles = request.app.state.auth, request.app.state.roles
     project = request.app.state.projects.get(plan.get("project") or "")
-    members = dict((project or {}).get("members", {}))
+    members = set((project or {}).get("members", {}))
+    line = (project or {}).get("business_line") or ""
+    if line:
+        members |= set((request.app.state.business_lines.get(line) or {}).get("members") or {})
+    open_mode = _access_mode(request) == "open"
     out = []
     for u in auth.list_users():
-        role = members.get(u["username"])
-        if role is None and u["role"] != "admin":
+        if u.get("status", "active") != "active" or "exec.run" not in roles.permissions(u["role"]):
             continue
-        if u.get("status", "active") != "active" or role == "viewer":
+        if not (open_mode or u["username"] in members or roles.level_of(u["role"]) == "platform"):
             continue
         out.append({"username": u["username"], "name": u.get("name", ""),
-                    "role": role, "role_label": PROJECT_ROLES.get(role, "系统管理员" if role is None else role)})
+                    "role": u["role"], "role_label": roles.name_of(u["role"])})
     return out
 
 
@@ -4754,7 +4901,7 @@ async def record_plan_results(
     by_id = {i["item_id"]: i for i in plan["items"]}
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     operator = _operator(request)
-    can_proxy = _project_role(request, plan.get("project")) in ("project_admin", "test_lead")
+    can_proxy = _can(request, plan.get("project"), "plan.assign")
     proxied: dict[str, str] = {}
     import copy
     rollback = copy.deepcopy((plan["items"], run["results"]))
@@ -6767,7 +6914,7 @@ async def list_eval_samples(request: Request, project: str | None = None) -> dic
     from app.agents.prompts import REQUIREMENT_ANALYSIS_LABELS
     from app.analysis_eval import METRIC_LABELS
 
-    _require_admin(request)
+    _require_perm(request, "sys.eval")
     store = request.app.state.analysis_eval
     samples = [_eval_sample_view(s) for s in store.list_samples(project)]
     running = store.running()
@@ -6780,7 +6927,7 @@ async def list_eval_samples(request: Request, project: str | None = None) -> dic
 async def get_eval_sample(request: Request, sample_id: str) -> dict:
     from app.agents.prompts import REQUIREMENT_ANALYSIS_LABELS
 
-    _require_admin(request)
+    _require_perm(request, "sys.eval")
     sample = request.app.state.analysis_eval.get_sample(sample_id)
     if sample is None:
         raise HTTPException(status_code=404, detail="样本不存在")
@@ -6796,7 +6943,7 @@ class EvalSampleBody(BaseModel):
 @router.put("/api/v1/analysis-eval/samples/{sample_id}")
 async def update_eval_sample(request: Request, sample_id: str, body: EvalSampleBody) -> dict:
     """修订标准答案（逐项文本）/ 标题 / 备注。"""
-    _require_admin(request)
+    _require_perm(request, "sys.eval")
     try:
         sample = request.app.state.analysis_eval.update_sample(sample_id, body.golden, body.title, body.notes, _operator(request))
     except KeyError:
@@ -6808,7 +6955,7 @@ async def update_eval_sample(request: Request, sample_id: str, body: EvalSampleB
 
 @router.delete("/api/v1/analysis-eval/samples/{sample_id}")
 async def delete_eval_sample(request: Request, sample_id: str) -> dict:
-    _require_admin(request)
+    _require_perm(request, "sys.eval")
     if not request.app.state.analysis_eval.delete_sample(sample_id):
         raise HTTPException(status_code=404, detail="样本不存在")
     return {"deleted": sample_id}
@@ -6829,7 +6976,7 @@ async def start_eval_run(request: Request, body: EvalRunBody | None = None) -> d
 
     from app.analysis_eval import run_eval
 
-    _require_admin(request)
+    _require_perm(request, "sys.eval")
     body = body or EvalRunBody()
     store = request.app.state.analysis_eval
     if store.running():
@@ -6857,7 +7004,7 @@ async def start_eval_run(request: Request, body: EvalRunBody | None = None) -> d
 
 @router.get("/api/v1/analysis-eval/runs")
 async def list_eval_runs(request: Request, limit: int = 50) -> dict:
-    _require_admin(request)
+    _require_perm(request, "sys.eval")
     return {"runs": request.app.state.analysis_eval.list_runs(limit)}
 
 
@@ -6865,7 +7012,7 @@ async def list_eval_runs(request: Request, limit: int = 50) -> dict:
 async def get_eval_run(request: Request, run_id: str) -> dict:
     from app.agents.prompts import REQUIREMENT_ANALYSIS_LABELS
 
-    _require_admin(request)
+    _require_perm(request, "sys.eval")
     run = request.app.state.analysis_eval.get_run(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="评测记录不存在")
@@ -6994,7 +7141,7 @@ def _project_view(request: Request, p: dict, stats: dict | None = None) -> dict:
         "owner": p.get("owner", ""), "status": p.get("status", "active"),
         "status_label": PROJECT_STATUSES.get(p.get("status", "active"), p.get("status")),
         "members": p.get("members", {}), "member_count": len(p.get("members", {})),
-        "my_role": _project_role(request, p["name"]),
+        "my_role": _current_user(request)["role"],
         "favorite": p["name"] in prefs["favorites"], "last_visited": recent.get(p["name"]),
         "created_by": p.get("created_by"), "created_at": p.get("created_at"),
         "updated_by": p.get("updated_by"), "updated_at": p.get("updated_at"),
@@ -7052,7 +7199,9 @@ async def list_projects(
     # 收藏置顶，其余按最近活动倒序
     merged.sort(key=lambda x: x["last_activity"], reverse=True)
     merged.sort(key=lambda x: not x.get("favorite"))
-    return {"projects": merged, "business_lines": pstore.business_lines()}
+    vlines = _visible_lines(request)
+    return {"projects": merged,
+            "business_lines": [n for n in pstore.business_lines() if vlines is None or n in vlines]}
 
 
 class BusinessLineBody(BaseModel):
@@ -7074,28 +7223,30 @@ def _line_view(request: Request, line: dict) -> dict:
     visible = _visible_projects(request)
     names = [p["name"] for p in pstore.list() if p.get("business_line") == line["name"]
              and (visible is None or p["name"] in visible)]
-    return {**line, "members": line.get("members") or {}, "projects": len(names), "project_names": sorted(names)}
+    auth, roles = request.app.state.auth, request.app.state.roles
+    members = line.get("members") or {}
+    member_roles = {u: roles.name_of(auth.public_user(u).get("role")) for u in members if auth.exists(u)}   # 各成员的全局角色名
+    return {**line, "members": members, "member_roles": member_roles, "projects": len(names), "project_names": sorted(names)}
 
 
 def _require_line_manage(request: Request, name: str | None = None) -> None:
-    """产品线的增改：系统管理员；开放模式下任何登录用户；按产品线模式下该产品线的管理员可改自己的产品线。"""
-    if _is_admin(request):
-        return
-    mode = _access_mode(request)
-    if mode == "open":
-        return
-    if mode == "line" and name and request.app.state.business_lines.role_in_line(name, _operator(request)) == "line_admin":
-        return
-    raise HTTPException(status_code=403, detail="仅系统管理员或该产品线管理员可维护产品线")
+    """产品线的增改与成员管理：角色须有「产品线维护」权限；改已有产品线还须看得到它（平台级角色 / 开放模式不限）。"""
+    _require_perm(request, "line.manage")
+    if name:
+        vlines = _visible_lines(request)
+        if vlines is not None and name not in vlines:
+            raise HTTPException(status_code=403, detail="无权维护该产品线（不是该产品线的成员）")
 
 
 @router.get("/api/v1/business-lines")
 async def list_business_lines(request: Request) -> dict:
-    """产品线清单（实体 + 项目数与项目名）：项目上出现过但未登记的产品线名自动登记。"""
+    """产品线清单（实体 + 项目数与项目名）：项目上出现过但未登记的产品线名自动登记。
+    非开放模式下普通用户只见自己所在的产品线与可见项目所属的产品线。"""
     lstore = request.app.state.business_lines
     for p in request.app.state.projects.list():
         lstore.ensure(p.get("business_line") or "", created_by=p.get("created_by"))
-    return {"business_lines": [_line_view(request, l) for l in lstore.list()]}
+    vlines = _visible_lines(request)
+    return {"business_lines": [_line_view(request, l) for l in lstore.list() if vlines is None or l["name"] in vlines]}
 
 
 @router.post("/api/v1/business-lines")
@@ -7108,6 +7259,7 @@ async def create_business_line(request: Request, body: BusinessLineBody) -> dict
                                                        created_by=_operator(request))
     except ProjectError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    request.state.audit_target = line["name"]
     return _line_view(request, line)
 
 
@@ -7133,19 +7285,22 @@ async def update_business_line(request: Request, name: str, body: BusinessLineUp
     if body.new_name and body.new_name.strip() and body.new_name.strip() != name:
         moved = request.app.state.projects.rename_business_line(name, line["name"])
         logger.info("产品线「{}」→「{}」：{} 个项目已更新", name, line["name"], moved)
+        request.state.audit_target = line["name"]
+        request.state.audit_detail = f"改名「{name}」→「{line['name']}」，联动 {moved} 个项目"
     return {**_line_view(request, line), "moved_projects": moved}
 
 
 class LineMemberBody(BaseModel):
-    role: str = "member"   # line_admin / member / viewer
+    role: str = "member"   # 已不参与鉴权，保留字段兼容旧调用
 
 
 @router.put("/api/v1/business-lines/{name}/members/{username}")
 async def set_line_member(request: Request, name: str, username: str, body: LineMemberBody) -> dict:
-    """产品线成员与角色：按产品线模式下，成员可见并可操作该产品线全部项目（管理员=项目管理员，成员=测试负责人，只读=只读）。"""
+    """产品线成员与角色：非开放模式下，成员可见并可操作该产品线全部项目（管理员=项目管理员，成员=测试负责人，只读=只读）。"""
     from app.projects import ProjectError
 
     _require_line_manage(request, name)
+    request.state.audit_detail = f"添加 {username}"
     if get_settings().auth_enabled and not request.app.state.auth.exists(username):
         raise HTTPException(status_code=400, detail=f"用户不存在: {username}")
     try:
@@ -7160,6 +7315,7 @@ async def remove_line_member(request: Request, name: str, username: str) -> dict
     from app.projects import ProjectError
 
     _require_line_manage(request, name)
+    request.state.audit_detail = f"移除 {username}"
     try:
         line = request.app.state.business_lines.remove_member(name, username)
     except ProjectError as e:
@@ -7172,7 +7328,7 @@ async def delete_business_line(request: Request, name: str, detach: bool = False
     """删除产品线（仅系统管理员）：仍有项目归属时拒绝；detach=true 则先把项目解除归属再删。"""
     from app.projects import ProjectError
 
-    _require_admin(request)
+    _require_perm(request, "line.delete")
     pstore, lstore = request.app.state.projects, request.app.state.business_lines
     attached = [p["name"] for p in pstore.list() if p.get("business_line") == name]
     if attached and not detach:
@@ -7196,14 +7352,14 @@ class ProjectBody(BaseModel):
 
 @router.post("/api/v1/projects")
 async def create_project(request: Request, body: ProjectBody) -> dict:
-    """创建项目：开放模式任何登录用户；按产品线模式该产品线的管理员；否则仅系统管理员。创建人与负责人自动成为项目管理员。"""
+    """创建项目：角色须有「新建项目」权限；挂到某条产品线下时还须看得到该产品线。创建人自动成为项目成员。"""
     from app.projects import ProjectError
 
-    mode = _access_mode(request)
-    if not _is_admin(request) and mode != "open":
-        if not (mode == "line" and body.business_line
-                and request.app.state.business_lines.role_in_line(body.business_line, _operator(request)) == "line_admin"):
-            raise HTTPException(status_code=403, detail="按产品线模式下，只有该产品线的管理员或系统管理员可创建项目")
+    _require_perm(request, "project.create")
+    if body.business_line:
+        vlines = _visible_lines(request)
+        if vlines is not None and body.business_line not in vlines:
+            raise HTTPException(status_code=403, detail="不是该产品线的成员，不能在该产品线下创建项目")
     auth = request.app.state.auth
     if body.owner.strip() and not auth.exists(body.owner.strip()) and get_settings().auth_enabled:
         raise HTTPException(status_code=400, detail=f"负责人不存在: {body.owner}")
@@ -7235,7 +7391,7 @@ async def update_project(request: Request, name: str, body: ProjectUpdateBody) -
     # 归档项目只允许「恢复」这一种修改；其余修改需 project.edit
     if body.status is not None and body.status != "archived":
         _require_project(request, name, "project.view")
-        if not _is_admin(request) and _project_role(request, name) != "project_admin":
+        if not _can(request, name, "project.edit"):
             raise HTTPException(status_code=403, detail="仅项目管理员可变更项目状态")
     else:
         _require_project(request, name, "project.edit")
@@ -7309,7 +7465,7 @@ def _project_contents(request: Request, name: str) -> dict:
 @router.get("/api/v1/projects/{name}/contents")
 async def project_contents(request: Request, name: str) -> dict:
     """删除项目前看一眼里面有什么（系统管理员）。"""
-    _require_admin(request)
+    _require_perm(request, "project.delete")
     if request.app.state.projects.get(name) is None:
         raise HTTPException(status_code=404, detail=f"项目不存在: {name}")
     c = _project_contents(request, name)
@@ -7324,7 +7480,7 @@ async def delete_project(request: Request, name: str, cascade: bool = False) -> 
     恢复后不再归属任何项目）、依赖关系图 / 版本 / 模块 / 画像 / 收藏一并清理。有排队或进行中的任务时拒绝。"""
     from app.projects import ProjectError
 
-    user = _require_admin(request)
+    user = _require_perm(request, "project.delete")
     if request.app.state.projects.get(name) is None:
         raise HTTPException(status_code=404, detail=f"项目不存在: {name}")
     st = request.app.state
@@ -7372,13 +7528,11 @@ async def toggle_project_favorite(request: Request, name: str) -> dict:
 
 class MemberBody(BaseModel):
     username: str
-    role: str  # project_admin / test_lead / tester / viewer
+    role: str = "member"  # 已不参与鉴权（能做什么由用户的全局角色决定），保留字段兼容旧调用
 
 
 @router.get("/api/v1/projects/{name}/members")
 async def list_members(request: Request, name: str) -> dict:
-    from app.permissions import PROJECT_ROLES
-
     p = _require_project(request, name, "project.view")
     if p is None:
         raise HTTPException(status_code=404, detail=f"项目不存在: {name}")
@@ -7386,15 +7540,15 @@ async def list_members(request: Request, name: str) -> dict:
     members = []
     for username, role in p["members"].items():
         info = auth.public_user(username) if auth.exists(username) else {"username": username, "name": "", "status": "unknown"}
-        members.append({"username": username, "role": role, "role_label": PROJECT_ROLES.get(role, role),
+        members.append({"username": username, "role": info.get("role"), "role_label": _role_label(request, info.get("role")),
                         "name": info.get("name", ""), "status": info.get("status", "active"),
                         "system_role": info.get("role")})
-    return {"project": name, "members": members, "roles": PROJECT_ROLES}
+    return {"project": name, "members": members, "roles": {}}
 
 
 @router.put("/api/v1/projects/{name}/members")
 async def set_member(request: Request, name: str, body: MemberBody) -> dict:
-    """添加成员或修改项目角色（项目管理员 / 系统管理员）。"""
+    """添加项目成员（角色须有「管理项目成员」权限）：成员只决定能看到这个项目，能做什么由各自的全局角色决定。"""
     from app.projects import ProjectError
 
     _require_project(request, name, "project.members")
@@ -7407,7 +7561,7 @@ async def set_member(request: Request, name: str, body: MemberBody) -> dict:
         p = request.app.state.projects.set_member(name, body.username, body.role, operator=_operator(request))
     except ProjectError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    request.state.audit_detail = f"{body.username} → {_role_label(body.role)}"
+    request.state.audit_detail = f"添加 {body.username}"
     logger.info("项目 {} 成员变更：{} → {}（操作人 {}）", name, body.username, body.role, _operator(request))
     return {"project": name, "members": p["members"]}
 
@@ -7610,7 +7764,7 @@ async def delete_module(request: Request, name: str, module_id: str, permanent: 
     try:
         if permanent:
             _module_of(request, name, module_id, "version.manage", allow_deleted=True)
-            if not _is_admin(request) and _project_role(request, name) != "project_admin":
+            if not _can(request, name, "project.edit"):
                 raise HTTPException(status_code=403, detail="永久删除仅限项目管理员")
             mstore.purge(module_id, _module_referenced(request, name))
             return {"deleted": module_id, "permanent": True}
@@ -7676,7 +7830,7 @@ class ProfileExtractBody(BaseModel):
 def _require_profile_admin(request: Request, name: str) -> None:
     """画像确认 / 手工维护 / 丢弃草稿：系统管理员或该项目的项目管理员。"""
     _require_project(request, name, "project.view")
-    if not _is_admin(request) and _project_role(request, name) != "project_admin":
+    if not _can(request, name, "project.edit"):
         raise HTTPException(status_code=403, detail="仅管理员可确认项目画像")
 
 
@@ -7695,7 +7849,7 @@ def _profile_view(request: Request, name: str) -> dict:
         "has_active": not is_empty_profile(active),
         "knowledge_auto": bool((request.app.state.projects.get(name) or {}).get("knowledge_auto", True)),
         "auto_due": should_auto_extract(request.app, name),
-        "can_confirm": _is_admin(request) or _project_role(request, name) == "project_admin",
+        "can_confirm": _can(request, name, "project.edit"),
         "rendered": request.app.state.profiles.render(
             name, get_settings().profile_budget_chars,
             description=(request.app.state.projects.get(name) or {}).get("description", "")),
@@ -7820,7 +7974,7 @@ async def backfill_project_knowledge(request: Request, name: str) -> dict:
 @router.get("/api/v1/knowledge/backfill")
 async def list_knowledge_backfill(request: Request) -> dict:
     """全部项目的回溯状态（系统管理员）。"""
-    _require_admin(request)
+    _require_perm(request, "sys.knowledge")
     acc = _accumulator(request.app)
     items = []
     for p in request.app.state.projects.list(include_archived=False):
@@ -7832,7 +7986,7 @@ async def list_knowledge_backfill(request: Request) -> dict:
 @router.post("/api/v1/knowledge/backfill")
 async def backfill_all_knowledge(request: Request) -> dict:
     """一键回溯全部项目（系统管理员）：跳过已关闭自动沉淀、没有历史产物、正在回溯中的项目，其余串行执行。"""
-    _require_admin(request)
+    _require_perm(request, "sys.knowledge")
     if not get_settings().knowledge_auto_ingest:
         raise HTTPException(status_code=409, detail="全局已关闭知识自动沉淀（knowledge_auto_ingest）")
     acc = _accumulator(request.app)
@@ -8032,8 +8186,7 @@ async def dependency_graph(request: Request, name: str, kind: str = "requirement
 
 
 def _can_do(request: Request, project: str, action: str) -> bool:
-    from app.permissions import role_allows
-    return _is_admin(request) or role_allows(_project_role(request, project), action)
+    return _can(request, project, action)
 
 
 class DependencyEdgeBody(BaseModel):
@@ -8200,7 +8353,7 @@ async def reports_summary(
 
 @router.get("/api/v1/learning/rules")
 async def list_rules(request: Request, status: str | None = None, project: str | None = None) -> dict:
-    _require_admin(request)  # 学习规则页仅管理员可见；规则注入生成走服务端内部逻辑，不受影响
+    _require_perm(request, "sys.learning")  # 学习规则页仅管理员可见；规则注入生成走服务端内部逻辑，不受影响
     return {"rules": [r.model_dump() for r in request.app.state.rules.list(status, project)]}
 
 
@@ -8213,7 +8366,7 @@ class LearningAnalyzeBody(BaseModel):
 async def analyze_learning(request: Request, body: LearningAnalyzeBody | None = None) -> dict:
     _ai_ctx(request, project=(body.project if body else None), purpose="修改习惯学习")
     """分析人工修改留痕，提炼规则候选（需求三十八，仅管理员）：候选须人工确认后才生效。"""
-    _require_admin(request)
+    _require_perm(request, "sys.learning")
     from app.agents.quality import run_learning_analysis
     from app.learning import collect_samples
 
@@ -8264,7 +8417,7 @@ class RuleConfirmBody(BaseModel):
 @router.post("/api/v1/learning/rules/{rule_id}/confirm")
 async def confirm_rule(request: Request, rule_id: str, body: RuleConfirmBody) -> dict:
     """负责人确认候选生效（需求三十八：加入项目规则/团队规则），并指定适用范围（需求三十九）。"""
-    _require_admin(request)
+    _require_perm(request, "sys.learning")
     try:
         rule = request.app.state.rules.confirm(rule_id, body.scope, body.project, body.module)
     except KeyError as e:
@@ -8276,7 +8429,7 @@ async def confirm_rule(request: Request, rule_id: str, body: RuleConfirmBody) ->
 
 @router.post("/api/v1/learning/rules/{rule_id}/ignore")
 async def ignore_rule(request: Request, rule_id: str) -> dict:
-    _require_admin(request)
+    _require_perm(request, "sys.learning")
     try:
         return request.app.state.rules.ignore(rule_id).model_dump()
     except KeyError as e:
@@ -8289,7 +8442,7 @@ class RuleUpdateBody(BaseModel):
 
 @router.put("/api/v1/learning/rules/{rule_id}")
 async def update_rule(request: Request, rule_id: str, body: RuleUpdateBody) -> dict:
-    _require_admin(request)
+    _require_perm(request, "sys.learning")
     try:
         return request.app.state.rules.update(rule_id, body.content).model_dump()
     except KeyError as e:
@@ -8300,7 +8453,7 @@ async def update_rule(request: Request, rule_id: str, body: RuleUpdateBody) -> d
 
 @router.delete("/api/v1/learning/rules/{rule_id}")
 async def delete_rule(request: Request, rule_id: str) -> dict:
-    _require_admin(request)
+    _require_perm(request, "sys.learning")
     if not request.app.state.rules.delete(rule_id):
         raise HTTPException(status_code=404, detail=f"规则不存在: {rule_id}")
     return {"deleted": rule_id}
@@ -8634,18 +8787,15 @@ async def retry_task(request: Request, task_id: str) -> dict:
 async def workbench(request: Request) -> dict:
     """我的工作台：我的项目、待评审、待修改、待执行、待确认需求、我的 AI 任务、最近操作。"""
     from app.audit import recent_by_user
-    from app.permissions import PROJECT_ROLES
     from app.tasks.points import iter_point_dicts as iter_points
 
     me = _operator(request)
     pstore = request.app.state.projects
     visible = _visible_projects(request)
-    projects = [{"project": p["name"], "role": "project_admin" if _is_admin(request) else pstore.role_of(p["name"], me),
-                 "status": p["status"]}
+    my_role = _current_user(request)["role"]
+    projects = [{"project": p["name"], "role": my_role, "role_label": _role_label(request, my_role), "status": p["status"]}
                 for p in pstore.list() if visible is None or p["name"] in visible]
-    for p in projects:
-        p["role_label"] = PROJECT_ROLES.get(p["role"], p["role"] or "")
-    can_review = {p["project"] for p in projects if _project_role(request, p["project"]) in ("project_admin", "test_lead")}
+    can_review = {p["project"] for p in projects} if (_has_perm(request, "case.review") or _has_perm(request, "point.review")) else set()
 
     pending_review, to_fix, my_ai = [], [], []
     for r in request.app.state.tasks.list(limit=100000, projects=visible):
@@ -8664,7 +8814,7 @@ async def workbench(request: Request) -> dict:
                 pending_review.append({**base, "kind": "point", "count": pt_pending})
             elif r.status == "completed" and c_pending:
                 pending_review.append({**base, "kind": "case", "count": c_pending})
-        if (pt_rejected or c_rejected) and (r.created_by == me or _project_role(request, proj) in ("project_admin", "test_lead", "tester")):
+        if (pt_rejected or c_rejected) and (r.created_by == me or _can(request, proj, "case.edit")):
             to_fix.append({**base, "points": pt_rejected, "cases": c_rejected, "has_proposal": bool(r.pending_fix)})
         if r.created_by == me:
             my_ai.append({**base, "error": r.error, "progress": r.progress, "case_count": len(cases)})
@@ -8695,9 +8845,7 @@ async def workbench(request: Request) -> dict:
 
 
 def can(request: Request, project: str | None, action: str) -> bool:
-    from app.permissions import role_allows
-
-    return role_allows(_project_role(request, project), action)
+    return _can(request, project, action)
 
 
 @router.get("/api/v1/search")
@@ -8796,14 +8944,16 @@ async def audit_list(
 
     if project:
         _require_project(request, project, "log.view")
-    if security and not _is_admin(request):
-        raise HTTPException(status_code=403, detail="安全日志仅系统管理员可查看")
+    if security and not _has_perm(request, "sys.audit"):
+        raise HTTPException(status_code=403, detail="安全日志需要「查看全部操作日志与安全日志」权限")
     since = None
     if days > 0:
         from datetime import timedelta
         since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
-    data = list_logs(project=project or None, kind=kind or None, user=user or None, keyword=keyword or None,
-                     since=since, security=security, visible=_visible_projects(request), me=_operator(request),
+    line = ((request.app.state.projects.get(project) or {}).get("business_line") or None) if project else None
+    data = list_logs(project=project or None, line=line, kind=kind or None, user=user or None, keyword=keyword or None,
+                     since=since, security=security,
+                     visible=None if _has_perm(request, "sys.audit") else (_visible_projects(request) or set()), me=_operator(request),
                      failed_only=failed_only, page=max(1, page), page_size=min(200, max(1, page_size)))
     data["kinds"] = KINDS
     return data
@@ -8981,7 +9131,7 @@ async def create_prompt_version(request: Request, key: str, body: PromptVersionB
     """新建 Prompt 版本（管理员）：默认草稿，activate=true 立即生效；占位符与默认版本一致方可保存。"""
     from app.prompts import PromptError
 
-    user = _require_admin(request)
+    user = _require_perm(request, "sys.prompts")
     try:
         version = request.app.state.prompts.create_version(key, body.content, note=body.note,
                                                            by=user["username"], activate=body.activate)
@@ -8996,7 +9146,7 @@ async def activate_prompt_version(request: Request, key: str, version_no: int) -
     """激活/回滚到指定版本（管理员）。"""
     from app.prompts import PromptError
 
-    user = _require_admin(request)
+    user = _require_perm(request, "sys.prompts")
     try:
         item = request.app.state.prompts.activate(key, version_no, by=user["username"])
     except PromptError as e:
@@ -9009,7 +9159,7 @@ async def activate_prompt_version(request: Request, key: str, version_no: int) -
 async def archive_prompt_version(request: Request, key: str, version_no: int) -> dict:
     from app.prompts import PromptError
 
-    _require_admin(request)
+    _require_perm(request, "sys.prompts")
     try:
         return request.app.state.prompts.archive(key, version_no)
     except PromptError as e:

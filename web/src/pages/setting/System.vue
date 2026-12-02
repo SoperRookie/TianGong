@@ -65,8 +65,8 @@ const filtered = () => kw.value ? CONFIG.filter(r => r.join(' ').toLowerCase().i
   <div class="stat-grid">
     <TgStat label="服务状态" :value="healthErr ? '异常' : (health?.status === 'ok' ? '正常' : (health?.status || '—'))" :foot="healthErr || `GET /health · ${checkedAt ? fmtTime(checkedAt, true) : ''}`" icon="shield" :color="healthErr ? 'red' : 'green'" />
     <TgStat label="版本" :value="health?.version ? 'v' + health.version : '—'" foot="app/__init__.py 单一来源" icon="git" color="blue" />
-    <TgStat label="当前登录" :value="auth.displayName" :foot="`${auth.user?.username} · ${auth.isAdmin ? '系统管理员' : '成员'} · 可见范围 ${auth.accessMode}`" icon="user" color="purple" />
-    <TgStat label="两步验证 / 可见范围" :value="auth.settings ? `${auth.settings.totp_enabled ? '开' : '关'} / ${auth.settings.access_mode}` : '—'" foot="设置 › 访问控制" icon="lock" color="orange" :to="auth.isAdmin ? { name: 'access' } : null" />
+    <TgStat label="当前登录" :value="auth.displayName" :foot="`${auth.user?.username} · ${auth.roleName} · 可见范围 ${auth.accessMode}`" icon="user" color="purple" />
+    <TgStat label="两步验证 / 可见范围" :value="auth.settings ? `${auth.settings.totp_enabled ? '开' : '关'} / ${auth.settings.access_mode}` : '—'" foot="设置 › 访问控制" icon="lock" color="orange" :to="auth.has('sys.settings') ? { name: 'access' } : null" />
   </div>
   <TgPanel :pad="false" class="mb">
     <div class="panel-pad" style="padding-bottom:10px"><div class="panel-head" style="margin-bottom:0"><div><div class="panel-title">配置项一览</div><div class="panel-hint">环境变量前缀 TIANGONG_，.env 经 load_dotenv 先载入；此表为静态说明（docs/xt/01），默认值与说明<b>以服务器 .env 为准</b>，页面不读取实际值。</div></div><input v-model="kw" class="field" style="width:220px" placeholder="搜索配置项" /></div></div>
