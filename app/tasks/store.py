@@ -57,6 +57,7 @@ class TaskRecord(BaseModel):
     pending_fix: dict | None = Field(default=None, description="待确认的 AI 修改提案（完整需求 7.3/9.4 确认流）：接受/拒绝前不落地")
     blind_spot_reviews: dict[str, dict] = Field(default_factory=dict, description="需求盲区处置记录：bs_id -> {text, status, note, by, at, target}（转待确认事项 / 转测试点 / 需求已说明 / 忽略）")
     point_chat: list[dict] = Field(default_factory=list, description="测试点对话记录：[{id, role, text, at, by, focus_ids, ops:[{op_id, op, tp_id, module, before, after, reason, status}]}]，提案确认后才落地")
+    case_chat: list[dict] = Field(default_factory=list, description="用例对话记录：结构同 point_chat，提案里 uid / case_id / changes（字段修改前后对照），确认后才落地")
     prompt_versions: dict[str, int] = Field(default_factory=dict, description="本任务用到的 Prompt 版本（核心规则 23）")
     deleted_at: str | None = Field(default=None, description="逻辑删除时间：删除后从列表与详情隐藏，管理员可在「已删除」里恢复")
     deleted_by: str | None = Field(default=None, description="删除人")

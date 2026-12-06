@@ -1184,6 +1184,123 @@ async def run_point_chat(llm: LLMClient, requirement: str, modules: list[dict], 
     return {"reply": str(data.get("reply") or "").strip(), "ops": ops, "dropped": dropped, "model_name": result.model_name}
 
 
+CASE_CHAT_FULL_LIMIT = 40   # 没勾选用例时，任务里用例不超过这个数才把全文都给模型；再多只给清单，避免一次对话塞进几十万字
+_CASE_CHAT_FIELDS = ("module", "title", "priority", "precondition", "steps", "keywords", "remark")
+_CASE_FIELD_LABELS = {"module": "模块", "title": "标题", "priority": "优先级", "precondition": "前置条件",
+                      "steps": "步骤与预期", "keywords": "关键词", "remark": "备注"}
+
+
+def _case_locked(reviews: dict[str, dict], uid: str) -> bool:
+    state = reviews.get(uid) or {}
+    return bool(state.get("locked")) or state.get("status") == "approved"
+
+
+def case_text(case: dict, field: str) -> str:
+    """用例字段的展示文本（对话提案里的修改前后对照用）。"""
+    if field == "steps":
+        return "\n".join(f"{i}. {s.get('action', '')} → {s.get('expected', '')}" for i, s in enumerate(case.get("steps") or [], 1))
+    return str(case.get(field, "") or "")
+
+
+def build_case_chat_ops(cases: list[dict], reviews: dict[str, dict], data: dict, full_uids: set[str]) -> tuple[list[dict], list[str]]:
+    """模型输出 → 用例对话提案（不改动 cases）。返回（提案, 被丢弃的说明）：
+    编号不存在、已通过锁定、没给全文就改、改后不合法或没变化、新增用例标题已存在的都丢弃并说明原因。"""
+    by_id = {str(c.get("case_id")): c for c in cases}
+    titles = {str(c.get("title", "")).strip() for c in cases}
+    ops: list[dict] = []
+    dropped: list[str] = []
+    touched: set[str] = set()
+    for raw in data.get("operations") or []:
+        if not isinstance(raw, dict):
+            continue
+        kind = str(raw.get("op", "")).strip().lower()
+        reason = str(raw.get("reason") or "").strip()
+        entry: dict = {"op_id": f"O{len(ops) + 1}", "op": kind, "reason": reason, "status": "pending"}
+        body = raw.get("case") if isinstance(raw.get("case"), dict) else {}
+        if kind in ("modify", "delete"):
+            case_id = str(raw.get("case_id", "")).strip()
+            origin = by_id.get(case_id)
+            if origin is None:
+                dropped.append(f"{case_id or '（无编号）'} 不存在")
+                continue
+            uid = str(origin.get("uid") or "")
+            if _case_locked(reviews, uid):
+                dropped.append(f"{case_id} 已通过锁定，需先解锁才能改")
+                continue
+            if uid in touched:
+                continue
+            entry.update(uid=uid, case_id=case_id, module=origin.get("module", ""), title=origin.get("title", ""),
+                         base_version=int(origin.get("version", 1)))
+            if kind == "modify":
+                if uid not in full_uids:
+                    dropped.append(f"{case_id} 没有把全文给 AI，不能直接改；请在列表里勾选它再提要求")
+                    continue
+                merged = {**origin, **{k: body[k] for k in _CASE_CHAT_FIELDS if k in body}}
+                try:
+                    after = TestCase.model_validate(merged).model_dump()
+                except ValidationError as e:
+                    dropped.append(f"{case_id} 改后的内容不合法：{str(e).splitlines()[1].strip()[:60] if len(str(e).splitlines()) > 1 else '字段不合法'}")
+                    continue
+                changes = [{"field": f, "label": _CASE_FIELD_LABELS[f], "before": case_text(origin, f), "after": case_text(after, f)}
+                           for f in _CASE_CHAT_FIELDS if case_text(origin, f) != case_text(after, f)]
+                if not changes:
+                    continue
+                entry.update(after={k: after[k] for k in _CASE_CHAT_FIELDS}, changes=changes)
+            touched.add(uid)
+        elif kind == "add":
+            try:
+                new = TestCase.model_validate({**{k: body[k] for k in _CASE_CHAT_FIELDS if k in body}, "case_id": "TC-X-000"}).model_dump()
+            except ValidationError:
+                dropped.append(f"新增「{str(body.get('title', ''))[:20]}」内容不完整（标题、模块、优先级、步骤必填）")
+                continue
+            title = new["title"]
+            if title in titles or any(o["op"] == "add" and o["title"] == title for o in ops):
+                dropped.append(f"新增「{title[:20]}」与已有用例标题重复")
+                continue
+            entry.update(module=new["module"], title=title, after={k: new[k] for k in _CASE_CHAT_FIELDS},
+                         changes=[{"field": f, "label": _CASE_FIELD_LABELS[f], "before": "", "after": case_text(new, f)}
+                                  for f in ("priority", "precondition", "steps") if case_text(new, f)])
+        else:
+            continue
+        ops.append(entry)
+    return ops, dropped
+
+
+async def run_case_chat(llm: LLMClient, requirement: str, cases: list[dict], reviews: dict[str, dict], history: list[dict],
+                        message: str, focus_uids: list[str], template: CustomTemplate | None, model: str | None) -> dict:
+    """用例对话：按用户一句话要求产出回复与修改 / 新增 / 删除提案（不直接应用，人确认后才落地）。
+    勾选了用例就只把勾选的全文给模型，其余只给清单；没勾选且用例不多时全文都给，多了只给清单（此时只能新增 / 删除）。"""
+    template = template or builtin_default_template()
+    known = {str(c.get("uid") or "") for c in cases}
+    focus = [u for u in focus_uids if u in known]
+    full_uids = set(focus) if focus else ({u for u in known} if len(cases) <= CASE_CHAT_FULL_LIMIT else set())
+
+    def mark(c: dict) -> dict:
+        return {"状态": "已通过锁定"} if _case_locked(reviews, str(c.get("uid") or "")) else {}
+
+    full = [{"case_id": c.get("case_id"), **{k: c.get(k) for k in _CASE_CHAT_FIELDS}, **mark(c)}
+            for c in cases if str(c.get("uid") or "") in full_uids]
+    index = [{"case_id": c.get("case_id"), "module": c.get("module"), "title": c.get("title"), "priority": c.get("priority"), **mark(c)}
+             for c in cases if str(c.get("uid") or "") not in full_uids]
+    parts = [f"需求内容：\n{wrap_data('需求原文', requirement)}"]
+    parts.append(f"可修改的用例全文{'（用户勾选的）' if focus else ''}：\n{wrap_data('用例全文', _dump(full))}" if full
+                 else "可修改的用例全文：无（用户没有勾选用例，且用例较多，本次只能新增或删除）")
+    if index:
+        parts.append(f"其余用例清单（只有标题，不能 modify）：\n{wrap_data('用例清单', _dump(index))}")
+    if history:
+        parts.append(f"此前的对话：\n{wrap_data('对话记录', _chat_history_text([{**m, 'ops': [{**o, 'tp_id': o.get('case_id') or o.get('title', '')} for o in m.get('ops') or []]} for m in history]))}")
+    parts.append(f"用户这一句话：\n{wrap_data('用户要求', message)}")
+    data, result = await _chat_json(
+        llm,
+        [{"role": "system", "content": prompt_text("case_chat").format(template_spec=template.prompt_spec())},
+         {"role": "user", "content": "\n\n".join(parts)}],
+        model,
+    )
+    ops, dropped = build_case_chat_ops(cases, reviews, data, full_uids)
+    return {"reply": str(data.get("reply") or "").strip(), "ops": ops, "dropped": dropped, "model_name": result.model_name,
+            "full": len(full), "total": len(cases)}
+
+
 def build_point_proposals(modules: list[dict], data: dict, allowed: set[str]) -> list[dict]:
     """AI 输出 → 修改提案列表（越权项在此过滤；不改动 modules）。"""
     proposals: list[dict] = []

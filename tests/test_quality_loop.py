@@ -1702,3 +1702,64 @@ async def test_测试点对话_提案确认后才落地(client):
     assert r["message"]["ops"][0]["status"] == "rejected" and "TP002" in await points()
     assert (await client.request("DELETE", f"/api/v1/tasks/{task_id}/points/chat")).json()["cleared"] == 6
     assert (await client.get(f"/api/v1/tasks/{task_id}/points/chat")).json()["messages"] == []
+
+
+async def test_用例对话_提案确认后才落地(client):
+    task_id = await _create_completed_task(
+        client, make_case(), make_case(case_id="TC-登录-002", title="验证密码错误提示"),
+        make_case(case_id="TC-登录-003", title="验证账号为空拦截"), make_case(case_id="TC-登录-004", title="验证重复的用例"),
+    )
+
+    async def cases():
+        task = (await client.get(f"/api/v1/tasks/{task_id}")).json()
+        return {c["title"]: c for c in task["result"]["cases"]}, task["case_reviews"]
+
+    before, _ = await cases()
+    uid = {t: c["uid"] for t, c in before.items()}
+    await client.post(f"/api/v1/tasks/{task_id}/review", json={"items": [{"case_id": "TC-登录-001", "action": "approve"}]})
+    new_steps = [{"action": "输入错误密码并点击登录", "expected": "提示「账号或密码错误」，停留在登录页"}]
+    good = {"module": "登录", "title": "验证密码错误提示", "priority": "P1", "precondition": "已注册账号", "steps": new_steps, "keywords": "登录", "remark": ""}
+    app.state.llm = StubLLM([json.dumps({"reply": "改一条，补一条，删一条。", "operations": [
+        {"op": "modify", "case_id": "TC-登录-001", "case": {**good, "title": "锁定的不该改"}, "reason": "x"},
+        {"op": "modify", "case_id": "TC-登录-002", "case": good, "reason": "预期写具体"},
+        {"op": "modify", "case_id": "TC-登录-003", "case": {**good, "title": "没勾选的不该改"}, "reason": "x"},
+        {"op": "modify", "case_id": "TC-登录-999", "case": good, "reason": "x"},
+        {"op": "add", "case": {"module": "登录", "title": "弱网下登录超时可重试", "priority": "P2", "steps": [{"action": "限速后登录", "expected": "提示超时并可重试"}]}, "reason": "补弱网"},
+        {"op": "add", "case": {"module": "登录", "title": "验证账号为空拦截", "priority": "P2", "steps": [{"action": "a", "expected": "b"}]}, "reason": "标题重复"},
+        {"op": "add", "case": {"module": "登录", "title": "缺步骤"}, "reason": "不完整"},
+        {"op": "delete", "case_id": "TC-登录-004", "reason": "重复"},
+    ]}, ensure_ascii=False)])
+    resp = await client.post(f"/api/v1/tasks/{task_id}/cases/chat", json={"message": "把密码错误的预期写具体", "focus_uids": [uid["验证密码错误提示"], "nope"]})
+    assert resp.status_code == 200, resp.text
+    msg = resp.json()["message"]
+    assert [(o["op"], o.get("case_id")) for o in msg["ops"]] == [("modify", "TC-登录-002"), ("add", None), ("delete", "TC-登录-004")]
+    assert len(msg["dropped"]) == 5 and msg["full"] == 1 and msg["total"] == 4
+    assert "steps" in [c["field"] for c in msg["ops"][0]["changes"]] and "title" not in [c["field"] for c in msg["ops"][0]["changes"]]
+    prompt = app.state.llm.calls[0]["messages"][1]["content"]
+    assert "用户勾选的" in prompt and "其余用例清单" in prompt and "已通过锁定" in prompt
+    now, _ = await cases()
+    assert {t: c["steps"] for t, c in now.items()} == {t: c["steps"] for t, c in before.items()}   # 提案不落地
+    # 驳回过的用例经对话修改后回到待评审；应用后版本 +1、来源测试点等原字段保留
+    await client.post(f"/api/v1/tasks/{task_id}/review", json={"items": [
+        {"case_id": "TC-登录-002", "action": "reject", "comment": "预期空泛", "reject_types": ["预期不可验证"]}]})
+    r = (await client.post(f"/api/v1/tasks/{task_id}/cases/chat/apply", json={"msg_id": msg["id"], "op_ids": ["O1", "O2", "O3"]})).json()
+    assert r["applied"] == ["O1", "O3", "O2"] and r["skipped"] == []
+    after, reviews = await cases()
+    fixed = after["验证密码错误提示"]
+    assert fixed["steps"] == new_steps and fixed["version"] == before["验证密码错误提示"]["version"] + 1 and fixed["uid"] == uid["验证密码错误提示"]
+    assert reviews[fixed["uid"]]["status"] == "pending" and reviews[fixed["uid"]]["locked"] is False and not reviews[fixed["uid"]].get("comment")
+    assert "验证重复的用例" not in after
+    added = after["弱网下登录超时可重试"]
+    assert added["source"] == "ai_fix" and reviews[added["uid"]]["status"] == "pending"
+    assert sorted(c["case_id"] for c in after.values()) == ["TC-登录-001", "TC-登录-002", "TC-登录-003", "TC-登录-004"]
+    task = (await client.get(f"/api/v1/tasks/{task_id}")).json()
+    assert task["fix_log"][-1]["source"] == "chat" and [d["action"] for d in task["fix_log"][-1]["diff"]] == ["modify", "delete", "add"]
+    # 提案给出后用例又被改过：标为已失效并跳过
+    app.state.llm = StubLLM([json.dumps({"reply": "再改一版。", "operations": [
+        {"op": "modify", "case_id": "TC-登录-002", "case": {**good, "remark": "第二版"}, "reason": "补备注"}]}, ensure_ascii=False)])
+    msg2 = (await client.post(f"/api/v1/tasks/{task_id}/cases/chat", json={"message": "加个备注"})).json()["message"]
+    assert msg2["full"] == 4   # 没勾选且用例不多：全文都给
+    await client.post(f"/api/v1/tasks/{task_id}/review", json={"items": [{"case_id": "TC-登录-002", "action": "approve"}]})
+    r = (await client.post(f"/api/v1/tasks/{task_id}/cases/chat/apply", json={"msg_id": msg2["id"], "op_ids": ["O1"]})).json()
+    assert r["applied"] == [] and "已通过锁定" in r["skipped"][0]["reason"] and r["message"]["ops"][0]["status"] == "stale"
+    assert (await client.request("DELETE", f"/api/v1/tasks/{task_id}/cases/chat")).json()["cleared"] == 4
