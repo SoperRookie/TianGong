@@ -21,6 +21,7 @@ import WbRejectForm from './components/WbRejectForm.vue'
 import WbFixProposals from './components/WbFixProposals.vue'
 import WbDupPairs from './components/WbDupPairs.vue'
 import WbImportDialog from './components/WbImportDialog.vue'
+import WbMinder from './components/WbMinder.vue'
 import CaseDetail from './components/CaseDetail.vue'
 import CaseNewDialog from './components/CaseNewDialog.vue'
 import { useReviewSession, nextPendingId, sourceText } from './components/WbSession'
@@ -67,6 +68,23 @@ const shown = computed(() => {
 const { size: pageSize, total: pageTotal, cur: curPage, rows: pageCases, pageOf } = usePager(shown, { page })
 watch([q, prio, () => scope.module], () => { if (page.value !== 1 && tab.value === 'cases') page.value = 1 })
 const groups = computed(() => groupRows(pageCases.value, c => c.module))
+/* 脑图视图：需求 → 模块 → 用例（优先级 / 状态）→ 前置条件、步骤 → 预期；画的是当前筛选的全部（不分页），点节点在右侧审核 */
+const view = computed({ get: () => (route.query.view === 'mind' ? 'mind' : 'list'), set: v => setQ({ view: v === 'mind' ? 'mind' : '' }) })
+const ST_TEXT = { pending: '待审核', approved: '已通过', rejected: '已驳回', draft: '草稿' }
+const mindRoot = computed(() => {
+  if (view.value !== 'mind' || !shown.value.length) return null
+  const light = shown.value.length > 150   // 超过 150 条只画到用例标题，不展开前置 / 步骤，否则布局会卡几十秒
+  return { data: { text: `${taskTitle.value}（${shown.value.length} 条）` }, children: groupRows(shown.value, c => c.module).map(([m, list]) => ({
+    data: { text: `${m || '（未分模块）'}（${list.length}）` },
+    children: list.map(c => ({
+      data: { text: c.title || c.case_id, key: c.uid, resource: [c.priority || 'P?', ST_TEXT[c.st] || '待审核'], expandState: 'collapse' },
+      children: light ? [] : [
+        ...(c.precondition ? [{ data: { text: c.precondition, resource: ['前置条件'] } }] : []),
+        ...(c.steps || []).map(x => ({ data: { text: x.action }, children: x.expected ? [{ data: { text: x.expected, resource: ['预期'] } }] : [] })),
+      ],
+    })),
+  })) }
+})
 const cur = computed(() => cases.value.find(c => c.uid === sel.value) || null)
 let located = false
 watch([pageCases, loading], () => {
@@ -256,7 +274,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
   <template v-else>
     <div v-if="error" class="err-box">{{ error.message }}</div>
     <div v-else-if="!task" class="page-loading"><span class="spinner" /> 加载任务…</div>
-    <WbShell v-else title="用例审核" badge="审核用例" :back-to="{ name: 'design-detail', params: { id: tid } }" :back-label="taskTitle" :task-status="task.status"
+    <WbShell v-else title="用例审核" badge="审核用例" :mind="tab === 'cases' && view === 'mind'" :back-to="{ name: 'design-detail', params: { id: tid } }" :back-label="taskTitle" :task-status="task.status"
       :stats="[['用例', stat.total], ['待审', stat.pending], ['正式', stat.approved], ['驳回', stat.rejected], ...(stat.draft ? [['草稿', stat.draft]] : [])]"
       :processed="session.processed.value" :elapsed="session.elapsed.value" :msg="session.msg.value" :msg-kind="session.msgKind.value" :keys="KEYS" :can-undo="session.history.value.length > 0"
       :checked="tab === 'cases' ? checked.size : 0" @undo="undo" @clear="checked = new Set()">
@@ -283,6 +301,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
           <div class="row">
             <TgSeg v-model="filter" :items="[['pending', '待审', stat.pending], ['approved', '通过', stat.approved], ['rejected', '驳回', stat.rejected], ...(stat.draft ? [['draft', '草稿', stat.draft]] : []), ['all', '全部', stat.total]]" />
             <input v-model="q" class="field small cw-search" placeholder="搜索编号 / 标题 / 步骤 / 来源测试点" />
+            <TgSeg v-model="view" :items="[['list', '列表'], ['mind', '脑图']]" />
           </div>
           <div class="row">
             <select v-model="prio" class="select small"><option value="">全部优先级</option><option v-for="p in PRIORITIES" :key="p" :value="p">{{ p }}</option></select>
@@ -294,6 +313,9 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
             <span v-if="someChecked" class="link" @click="checked = new Set()">取消勾选</span>
           </div>
         </div>
+        <WbMinder v-if="view === 'mind' && mindRoot" :root="mindRoot" :sel="sel" :hint="shown.length > 150 ? `共 ${shown.length} 条，只画到用例标题；筛选到 150 条以内可展开步骤` : ''" @select="select" />
+        <TgEmpty v-else-if="view === 'mind'" title="这一类为空" hint="切到「全部」或调整筛选" />
+        <template v-else>
         <div class="list-scroll">
           <template v-for="([m, list]) in groups" :key="m">
             <div class="grp"><span :title="m" class="cw-grp" @click="toggleModule(m)">{{ m }}</span><span>{{ list.length }}</span></div>
@@ -308,6 +330,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
           <TgEmpty v-if="!groups.length" :title="filter === 'pending' ? '待审已清空' : '这一类为空'" hint="切到「全部」或调整端 / 模块筛选" />
         </div>
         <TgPager compact auto :page="curPage" :size="pageSize" :total="pageTotal" @update:page="goPage" @update:size="v => { pageSize = v; goPage(1) }" />
+        </template>
       </template>
       <template v-if="tab === 'cases'" #detail>
         <template v-if="cur">

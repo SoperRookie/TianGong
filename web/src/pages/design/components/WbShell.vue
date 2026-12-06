@@ -9,6 +9,7 @@ defineProps({
   processed: { type: Number, default: 0 }, elapsed: { type: String, default: '00:00' },
   msg: { type: String, default: '' }, msgKind: { type: String, default: '' },
   keys: { type: Array, default: () => [] },      // [[key, label]]
+  mind: Boolean,   // 脑图视图：左栏放大给脑图，右栏收窄放详情
   canUndo: Boolean, checked: { type: Number, default: 0 }, checkedLabel: { type: String, default: '条' },
 })
 const emit = defineEmits(['undo', 'clear'])
@@ -22,7 +23,7 @@ const emit = defineEmits(['undo', 'clear'])
   </div>
   <slot name="banner" />
   <slot name="workbench">
-    <div class="workbench">
+    <div class="workbench" :class="{ mind }">
       <div class="panel list-pane"><slot name="list" /></div>
       <div class="panel panel-pad detail-pane"><slot name="detail" /></div>
     </div>
@@ -37,6 +38,8 @@ const emit = defineEmits(['undo', 'clear'])
   <div v-if="checked" class="batch">已选 {{ checked }} {{ checkedLabel }}<slot name="batch" /><span class="x" @click="emit('clear')">✕</span></div>
 </template>
 <style scoped>
+.workbench.mind { grid-template-columns: minmax(0, 1fr) 400px; }
+@media (max-width: 1280px) { .workbench.mind { grid-template-columns: minmax(0, 1fr) 320px; } }
 .wb-title { margin: 0; font-size: 19px; font-weight: 780; }
 .wb-msg { color: #2b3b5b; font-weight: 600; max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wb-msg.err { color: var(--red); }

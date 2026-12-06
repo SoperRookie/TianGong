@@ -65,6 +65,8 @@ PROMPT_DEFS: list[dict] = [
      "where": "测试点审核 → 人工对比"},
     {"key": "point_supplement", "name": "测试点人工补充", "kind": "system", "default": P.POINT_SUPPLEMENT_SYSTEM,
      "where": "测试点审核 → AI 补充测试点：按用户一句话要求只补新增，带 ref / 依据"},
+    {"key": "point_chat", "name": "测试点对话修改", "kind": "system", "default": P.POINT_CHAT_SYSTEM,
+     "where": "测试点审核 → AI 对话：按用户一句话要求产出修改 / 新增 / 删除提案，逐条确认后才落地；提问时只回答不改"},
     {"key": "point_review", "name": "测试点独立评审", "kind": "system", "default": P.POINT_REVIEW_SYSTEM,
      "where": "拆解 / 延伸 / 查漏之后自动（配置 point_review）/ 测试点页「AI 评审」：逐条挑合写 / 不可验证 / 数值改写 / ref 对不上 / UI 外观 / 超出需求 / 维度不符，标到条目上"},
     {"key": "case_dup_judge", "name": "用例语义查重", "kind": "system", "default": P.CASE_DUP_JUDGE_SYSTEM,

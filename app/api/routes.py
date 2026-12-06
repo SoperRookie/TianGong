@@ -749,7 +749,7 @@ def _role_view(request: Request, role: dict, counts: dict[str, int]) -> dict:
 @router.get("/api/v1/roles")
 async def list_roles(request: Request) -> dict:
     """角色清单 + 可勾选的权限分组（每项带所在层：勾选它至少需要的角色级别）。"""
-    from app.permissions import LEVELS, PERMISSION_GROUPS, action_level
+    from app.permissions import IMPLIED_BY, LEVELS, PERMISSION_GROUPS, action_level
 
     if not (_has_perm(request, "sys.roles") or _has_perm(request, "sys.users")):
         raise _no_perm(request, "sys.roles")
@@ -757,7 +757,8 @@ async def list_roles(request: Request) -> dict:
     for u in request.app.state.auth.list_users():
         counts[u["role"]] = counts.get(u["role"], 0) + 1
     groups = [{"key": g["key"], "label": g["label"],
-               "items": [{"key": k, "label": label, "level": action_level(k)} for k, label in g["items"]]}
+               "items": [{"key": k, "label": label, "level": action_level(k), "implied_by": IMPLIED_BY.get(k)}
+                         for k, label in g["items"]]}
               for g in PERMISSION_GROUPS]
     return {"roles": [_role_view(request, r, counts) for r in request.app.state.roles.list()],
             "groups": groups, "levels": LEVELS, "my_permissions": sorted(_perms(request))}
@@ -3477,6 +3478,138 @@ async def add_task_points(request: Request, task_id: str, body: PointAddBody) ->
     bump_tp_seq(record.analysis)
     store.save(record)
     return {"task_id": task_id, "added": added, "skipped": skipped, "test_points": modules}
+
+
+# ---- 测试点对话：用自然语言提要求，AI 给出修改 / 新增 / 删除提案，逐条确认后才落地 ----
+
+_POINT_CHAT_KEEP = 100  # 每个任务保留的对话条数
+
+
+class PointChatBody(BaseModel):
+    message: str
+    focus_ids: list[str] = []   # 提问时勾选的测试点：修改与删除默认只针对它们
+
+
+@router.get("/api/v1/tasks/{task_id}/points/chat")
+async def get_point_chat(request: Request, task_id: str) -> dict:
+    record = _task(request, task_id, "point.view")
+    return {"task_id": task_id, "messages": record.point_chat}
+
+
+@router.post("/api/v1/tasks/{task_id}/points/chat")
+async def point_chat(request: Request, task_id: str, body: PointChatBody) -> dict:
+    """测试点对话：把用户的一句话连同需求、当前测试点与此前对话交给模型，返回回复与提案。
+    提案只是建议，不改动测试点；经 /points/chat/apply 确认后才落地。"""
+    from app.agents.quality import run_point_chat
+    from app.tasks.points import find_point
+
+    record, modules = _points_record(request, task_id, "point.ai")
+    message = body.message.strip()
+    if not message:
+        raise HTTPException(status_code=400, detail="请输入要求")
+    if len(message) > 4000:
+        raise HTTPException(status_code=400, detail="一次输入不超过 4000 字")
+    _ai_ctx(request, record)
+    focus = [i for i in dict.fromkeys(body.focus_ids) if find_point(modules, i)]
+    ctx = record.context or {}
+    try:
+        outcome = await run_point_chat(request.app.state.llm, ctx.get("requirement", ""), modules,
+                                       record.point_chat, message, focus, ctx.get("model"))
+    except (MissingAPIKeyError, AllModelsFailedError, LLMOutputError) as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    operator = _operator(request)
+    reply = outcome["reply"] or ("已按要求给出提案，请逐条确认。" if outcome["ops"] else "没有需要改动的内容。")
+    answer = {"id": uuid.uuid4().hex[:10], "role": "assistant", "text": reply, "at": now, "ops": outcome["ops"],
+              "dropped": outcome["dropped"], "model_name": outcome.get("model_name")}
+    record.point_chat = [*record.point_chat,
+                         {"id": uuid.uuid4().hex[:10], "role": "user", "text": message, "at": now, "by": operator,
+                          "focus_ids": focus},
+                         answer][-_POINT_CHAT_KEEP:]
+    request.app.state.tasks.save(record)
+    request.state.audit_detail = f"提案 {len(outcome['ops'])} 条"
+    logger.info("任务 {} 测试点对话：提案 {} 条，丢弃 {} 条", task_id, len(outcome["ops"]), len(outcome["dropped"]))
+    return {"task_id": task_id, "message": answer, "messages": record.point_chat}
+
+
+class PointChatApplyBody(BaseModel):
+    msg_id: str
+    op_ids: list[str]
+    action: str = "apply"   # apply 应用 / reject 忽略
+
+
+@router.post("/api/v1/tasks/{task_id}/points/chat/apply")
+async def apply_point_chat(request: Request, task_id: str, body: PointChatApplyBody) -> dict:
+    """确认对话提案：应用或忽略所选项。修改 / 删除走测试点审核的同一条落地路径（权限、乐观锁、版本、回收站都一样），
+    新增按人工新增落地为待审核。提案给出后测试点又变过（被改过、被删、已通过锁定）的标为已失效并跳过，不覆盖别人的改动。"""
+    from app.tasks.points import find_point
+
+    record, modules = _points_record(request, task_id, "point.edit")
+    msg = next((m for m in record.point_chat if m.get("id") == body.msg_id and m.get("role") == "assistant"), None)
+    if msg is None:
+        raise HTTPException(status_code=404, detail="对话记录不存在，可能已被清空")
+    if body.action not in ("apply", "reject"):
+        raise HTTPException(status_code=400, detail="action 只能是 apply 或 reject")
+    chosen = [o for o in msg.get("ops") or [] if o["op_id"] in set(body.op_ids) and o.get("status") == "pending"]
+    if not chosen:
+        raise HTTPException(status_code=400, detail="没有待确认的提案")
+    operator = _operator(request)
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    skipped: list[dict] = []
+    applied: list[str] = []
+    if body.action == "reject":
+        for o in chosen:
+            o.update(status="rejected", by=operator, at=now)
+    else:
+        review_items: list[PointReviewItem] = []
+        additions: list[dict] = []
+        ready: list[dict] = []
+        for o in chosen:
+            if o["op"] == "add":
+                additions.append({"module": o["module"], "point": o["after"], "dimension": o.get("dimension", ""),
+                                  "ref": o.get("ref", ""), **({"basis": o["basis"]} if o.get("basis") else {})})
+                ready.append(o)
+                continue
+            found = find_point(modules, o["tp_id"])
+            why = ("测试点已不存在" if found is None
+                   else "测试点已通过锁定" if found[1].get("locked") or found[1].get("status") == "approved"
+                   else "提案给出后测试点又被改过" if int(found[1].get("version", 1)) != o.get("base_version") else "")
+            if why:
+                o.update(status="stale", note=why, at=now)
+                skipped.append({"op_id": o["op_id"], "tp_id": o["tp_id"], "reason": why})
+                continue
+            if o["op"] == "modify":
+                review_items.append(PointReviewItem(tp_id=o["tp_id"], action="modify", point=o["after"],
+                                                    dimension=o.get("dimension"), base_version=o["base_version"],
+                                                    comment=f"AI 对话：{o.get('reason') or '按要求修改'}"))
+            else:
+                review_items.append(PointReviewItem(tp_id=o["tp_id"], action="delete",
+                                                    comment=f"AI 对话：{o.get('reason') or '按要求删除'}"))
+            ready.append(o)
+        # 先改 / 删（整批原子，权限与乐观锁由审核接口把关），成功后再新增
+        if review_items:
+            await review_points(request, task_id, PointReviewBody(items=review_items))
+        if additions:
+            await add_task_points(request, task_id, PointAddBody(points=additions))
+        for o in ready:
+            o.update(status="applied", by=operator, at=now)
+            applied.append(o["op_id"])
+    request.app.state.tasks.save(record)
+    request.state.audit_detail = (f"忽略 {len(chosen)} 条" if body.action == "reject"
+                                  else f"应用 {len(applied)} 条，失效跳过 {len(skipped)} 条")
+    return {"task_id": task_id, "applied": applied, "skipped": skipped, "message": msg, "messages": record.point_chat,
+            "test_points": (record.analysis or {}).get("test_points", [])}
+
+
+@router.delete("/api/v1/tasks/{task_id}/points/chat")
+async def clear_point_chat(request: Request, task_id: str) -> dict:
+    """清空对话记录（已应用的改动不受影响，仍在版本历史里）。"""
+    record = _task(request, task_id, "point.ai")
+    cleared = len(record.point_chat)
+    record.point_chat = []
+    request.app.state.tasks.save(record)
+    request.state.audit_detail = f"清空 {cleared} 条"
+    return {"task_id": task_id, "cleared": cleared}
 
 
 @router.post("/api/v1/tasks/{task_id}/points/gap-check")
@@ -7629,10 +7762,20 @@ def _project_contents(request: Request, name: str) -> dict:
             "deleted_tasks": len(st.tasks.list(limit=100000, project=name, deleted=True))}
 
 
+def _require_project_delete(request: Request, name: str) -> dict:
+    """删除项目：角色须有「删除项目」权限（勾了「产品线维护」的自带），且项目在自己的可见范围内——
+    产品线级角色只能删自己所在产品线（或自己参与的项目）里的，看不到的项目删不了。"""
+    user = _require_perm(request, "project.delete")
+    visible = _visible_projects(request)
+    if visible is not None and name not in visible:
+        raise HTTPException(status_code=403, detail="无权删除该项目（不在你所在的产品线或参与的项目内）")
+    return user
+
+
 @router.get("/api/v1/projects/{name}/contents")
 async def project_contents(request: Request, name: str) -> dict:
-    """删除项目前看一眼里面有什么（系统管理员）。"""
-    _require_perm(request, "project.delete")
+    """删除项目前看一眼里面有什么。"""
+    _require_project_delete(request, name)
     if request.app.state.projects.get(name) is None:
         raise HTTPException(status_code=404, detail=f"项目不存在: {name}")
     c = _project_contents(request, name)
@@ -7647,7 +7790,7 @@ async def delete_project(request: Request, name: str, cascade: bool = False) -> 
     恢复后不再归属任何项目）、依赖关系图 / 版本 / 模块 / 画像 / 收藏一并清理。有排队或进行中的任务时拒绝。"""
     from app.projects import ProjectError
 
-    user = _require_perm(request, "project.delete")
+    user = _require_project_delete(request, name)
     if request.app.state.projects.get(name) is None:
         raise HTTPException(status_code=404, detail=f"项目不存在: {name}")
     st = request.app.state

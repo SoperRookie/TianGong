@@ -1640,3 +1640,65 @@ async def test_重置用例审核状态脚本_只挑非未审核与锁定的_草
     targets, counts = mod.plan_items(task)
     assert targets == [] and counts == {"pending": 3, "draft": 1}
     assert all(not s.get("locked") for s in task["case_reviews"].values())
+
+
+# ---- 测试点对话：提要求 → 提案 → 逐条确认才落地 ----
+
+
+async def test_测试点对话_提案确认后才落地(client):
+    data = await _create_confirm_task(client)
+    task_id = data["task_id"]
+
+    async def points():
+        task = (await client.get(f"/api/v1/tasks/{task_id}")).json()
+        return {p["tp_id"]: p for m in task["analysis"]["test_points"] for p in m["points"]}
+
+    before = await points()
+    await client.post(f"/api/v1/tasks/{task_id}/points/review", json={"items": [{"tp_id": "TP001", "action": "approve"}]})
+    app.state.llm = StubLLM([
+        json.dumps({"reply": "改了一条，补了一条，删了一条。", "operations": [
+            {"op": "modify", "tp_id": "TP001", "point": "已锁定的不该被改", "reason": "x"},
+            {"op": "modify", "tp_id": "TP002", "point": "密码错误时点击登录，提示「账号或密码错误」且不跳转", "reason": "补提示文案"},
+            {"op": "modify", "tp_id": "TP999", "point": "不存在的编号", "reason": "x"},
+            {"op": "add", "module": "登录", "point": "弱网下点击登录 10 秒无响应时提示网络超时并可重试", "dimension": "网络", "ref": "", "reason": "按常见缺陷补"},
+            {"op": "delete", "tp_id": "TP003", "reason": "与 TP002 重复"},
+        ]}, ensure_ascii=False),
+        json.dumps({"reply": "这条是验证锁定规则的。", "operations": []}, ensure_ascii=False),
+    ])
+    resp = await client.post(f"/api/v1/tasks/{task_id}/points/chat", json={"message": "把登录失败的写具体，补弱网", "focus_ids": ["TP002", "TP404"]})
+    assert resp.status_code == 200, resp.text
+    msg = resp.json()["message"]
+    assert [(o["op"], o.get("tp_id")) for o in msg["ops"]] == [("modify", "TP002"), ("add", None), ("delete", "TP003")]
+    assert len(msg["dropped"]) == 2 and "已通过锁定" in msg["dropped"][0]
+    user_prompt = app.state.llm.calls[0]["messages"][1]["content"]
+    assert "已通过锁定" in user_prompt and "用户勾选的测试点编号：TP002" in user_prompt and "TP404" not in user_prompt
+    # 提案只是建议：测试点没动
+    now = await points()
+    assert {k: v["point"] for k, v in now.items()} == {k: v["point"] for k, v in before.items()}
+    chat = (await client.get(f"/api/v1/tasks/{task_id}/points/chat")).json()["messages"]
+    assert [m["role"] for m in chat] == ["user", "assistant"] and chat[0]["focus_ids"] == ["TP002"]
+    # 提案给出后 TP002 又被人改过：应用时标为已失效并跳过，其余照常落地
+    await client.post(f"/api/v1/tasks/{task_id}/points/review", json={"items": [
+        {"tp_id": "TP002", "action": "modify", "point": "人工先改了一版", "base_version": now["TP002"]["version"]}]})
+    resp = await client.post(f"/api/v1/tasks/{task_id}/points/chat/apply", json={"msg_id": msg["id"], "op_ids": ["O1", "O2", "O3"]})
+    assert resp.status_code == 200, resp.text
+    r = resp.json()
+    assert r["applied"] == ["O2", "O3"] and r["skipped"][0]["tp_id"] == "TP002" and "又被改过" in r["skipped"][0]["reason"]
+    assert [o["status"] for o in r["message"]["ops"]] == ["stale", "applied", "applied"]
+    after = await points()
+    assert after["TP002"]["point"] == "人工先改了一版" and "TP003" not in after
+    new = next(p for p in after.values() if p["point"].startswith("弱网下点击登录"))
+    assert new["status"] == "pending" and new["source"] == "manual" and new["basis"] == "按常见缺陷补"
+    # 已处理的提案不能再确认；提问只回答不出提案，上一轮对话带进 Prompt
+    assert (await client.post(f"/api/v1/tasks/{task_id}/points/chat/apply", json={"msg_id": msg["id"], "op_ids": ["O2"]})).status_code == 400
+    resp = await client.post(f"/api/v1/tasks/{task_id}/points/chat", json={"message": "TP001 是验什么的"})
+    assert resp.json()["message"]["ops"] == [] and resp.json()["message"]["text"] == "这条是验证锁定规则的。"
+    assert "此前的对话" in app.state.llm.calls[1]["messages"][1]["content"] and "已失效" in app.state.llm.calls[1]["messages"][1]["content"]
+    assert (await client.post(f"/api/v1/tasks/{task_id}/points/chat", json={"message": "  "})).status_code == 400
+    # 忽略与清空
+    app.state.llm = StubLLM([json.dumps({"reply": "删一条。", "operations": [{"op": "delete", "tp_id": "TP002", "reason": "不要了"}]}, ensure_ascii=False)])
+    msg2 = (await client.post(f"/api/v1/tasks/{task_id}/points/chat", json={"message": "删掉 TP002"})).json()["message"]
+    r = (await client.post(f"/api/v1/tasks/{task_id}/points/chat/apply", json={"msg_id": msg2["id"], "op_ids": ["O1"], "action": "reject"})).json()
+    assert r["message"]["ops"][0]["status"] == "rejected" and "TP002" in await points()
+    assert (await client.request("DELETE", f"/api/v1/tasks/{task_id}/points/chat")).json()["cleared"] == 6
+    assert (await client.get(f"/api/v1/tasks/{task_id}/points/chat")).json()["messages"] == []
