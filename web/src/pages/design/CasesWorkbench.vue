@@ -161,6 +161,11 @@ async function copyCase(c = cur.value) {
 }
 function toggleCheck(id = sel.value) { if (!id) return; const s = new Set(checked.value); s.has(id) ? s.delete(id) : s.add(id); checked.value = s }
 function toggleModule(m) { const ids = (groups.value.find(([k]) => k === m) || [, []])[1].map(c => c.uid); const s = new Set(checked.value); const all = ids.every(i => s.has(i)); ids.forEach(i => all ? s.delete(i) : s.add(i)); checked.value = s }
+/* 一键全选：勾选当前筛选结果的全部条目（含其他页）；已全选时再点取消。只选本页另给入口。 */
+const allChecked = computed(() => shown.value.length > 0 && shown.value.every(x => checked.value.has(x.uid)))
+const someChecked = computed(() => shown.value.some(x => checked.value.has(x.uid)))
+function toggleAll() { const s = new Set(checked.value), all = allChecked.value; shown.value.forEach(x => all ? s.delete(x.uid) : s.add(x.uid)); checked.value = s }
+function checkPage() { const s = new Set(checked.value); pageCases.value.forEach(x => s.add(x.uid)); checked.value = s }
 const checkedCases = computed(() => [...checked.value].map(id => cases.value.find(c => c.uid === id)).filter(Boolean))
 async function batchReview(action, payload = {}) {
   const list = checkedCases.value.filter(c => action === 'approve' ? c.st !== 'approved' && c.st !== 'draft' : action === 'reject' ? c.st !== 'draft' : true); if (!list.length) { session.note('没有可操作的选中项', 'warn'); return }
@@ -283,6 +288,11 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
             <select v-model="prio" class="select small"><option value="">全部优先级</option><option v-for="p in PRIORITIES" :key="p" :value="p">{{ p }}</option></select>
             <span class="tiny muted">{{ scope.module ? `模块：${scope.module}` : '模块树可筛选' }}</span>
           </div>
+          <div class="row wb-all">
+            <label class="row"><input type="checkbox" :checked="allChecked" :indeterminate.prop="someChecked && !allChecked" :disabled="!shown.length" @change="toggleAll" /> 全选当前筛选的 {{ shown.length }} 条<span v-if="shown.length > pageCases.length" class="muted">（含其他页）</span></label>
+            <span v-if="shown.length > pageCases.length" class="link" @click="checkPage">只选本页 {{ pageCases.length }} 条</span>
+            <span v-if="someChecked" class="link" @click="checked = new Set()">取消勾选</span>
+          </div>
         </div>
         <div class="list-scroll">
           <template v-for="([m, list]) in groups" :key="m">
@@ -359,6 +369,9 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
   </template>
 </template>
 <style scoped>
+.wb-all { gap: 10px; font-size: 12px; }
+.wb-all label { gap: 5px; cursor: pointer; }
+.wb-all .link { cursor: pointer; }
 .cw-search { flex: 1; min-width: 120px; }
 .cw-grp { cursor: pointer; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .list-tools .seg { flex-wrap: wrap; }

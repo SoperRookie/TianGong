@@ -181,6 +181,11 @@ async function saveEdit(v) {
 }
 function toggleCheck(id = sel.value) { if (!id) return; const s = new Set(checked.value); s.has(id) ? s.delete(id) : s.add(id); checked.value = s }
 function toggleModule(m) { const ids = (groups.value.find(([k]) => k === m) || [, []])[1].map(p => p.tp_id); const s = new Set(checked.value); const all = ids.every(i => s.has(i)); ids.forEach(i => all ? s.delete(i) : s.add(i)); checked.value = s }
+/* 一键全选：勾选当前筛选结果的全部条目（含其他页）；已全选时再点取消。只选本页另给入口。 */
+const allChecked = computed(() => shown.value.length > 0 && shown.value.every(x => checked.value.has(x.tp_id)))
+const someChecked = computed(() => shown.value.some(x => checked.value.has(x.tp_id)))
+function toggleAll() { const s = new Set(checked.value), all = allChecked.value; shown.value.forEach(x => all ? s.delete(x.tp_id) : s.add(x.tp_id)); checked.value = s }
+function checkPage() { const s = new Set(checked.value); pagePoints.value.forEach(x => s.add(x.tp_id)); checked.value = s }
 const checkedList = computed(() => [...checked.value])
 async function batchApprove() {
   const ids = checkedList.value.filter(id => points.value.find(p => p.tp_id === id)?.status !== 'approved'); if (!ids.length) return
@@ -322,6 +327,11 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
             <span v-if="sharedInfo" class="tiny muted" title="PC 与 H5 相同的规则只保留一份，归「PC/H5 通用」；只有某一端才有的在 PC / H5 里，可按端各自审核、生成、导出">PC 与 H5 相同的 {{ sharedInfo.merged }} 条已合并为通用<template v-if="sharedInfo.pc_only || sharedInfo.h5_only">，按文字归到 PC 特有 {{ sharedInfo.pc_only }} 条 / H5 特有 {{ sharedInfo.h5_only }} 条</template></span>
             <select v-model="dim" class="select small"><option value="">全部维度</option><option v-for="d in [...new Set(points.map(p => p.dimension).filter(Boolean))]" :key="d" :value="d">{{ d }}</option></select>
           </div>
+          <div class="row wb-all">
+            <label class="row"><input type="checkbox" :checked="allChecked" :indeterminate.prop="someChecked && !allChecked" :disabled="!shown.length" @change="toggleAll" /> 全选当前筛选的 {{ shown.length }} 条<span v-if="shown.length > pagePoints.length" class="muted">（含其他页）</span></label>
+            <span v-if="shown.length > pagePoints.length" class="link" @click="checkPage">只选本页 {{ pagePoints.length }} 条</span>
+            <span v-if="someChecked" class="link" @click="checked = new Set()">取消勾选</span>
+          </div>
         </div>
         <div class="list-scroll">
           <template v-for="([m, list]) in groups" :key="m">
@@ -383,6 +393,9 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
   </template>
 </template>
 <style scoped>
+.wb-all { gap: 10px; font-size: 12px; }
+.wb-all label { gap: 5px; cursor: pointer; }
+.wb-all .link { cursor: pointer; }
 .pw-search { flex: 1; min-width: 120px; }
 .pw-grp { cursor: pointer; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pw-bt { height: 28px; background: #2f4468; color: #fff; border-color: #3f5884; }
