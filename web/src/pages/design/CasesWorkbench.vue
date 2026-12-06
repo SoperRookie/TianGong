@@ -22,6 +22,7 @@ import WbFixProposals from './components/WbFixProposals.vue'
 import WbDupPairs from './components/WbDupPairs.vue'
 import WbImportDialog from './components/WbImportDialog.vue'
 import WbMinder from './components/WbMinder.vue'
+import PointChat from './components/PointChat.vue'
 import CaseDetail from './components/CaseDetail.vue'
 import CaseNewDialog from './components/CaseNewDialog.vue'
 import { useReviewSession, nextPendingId, sourceText } from './components/WbSession'
@@ -213,6 +214,8 @@ async function undo() { const h = await session.undoLast(); if (h?.id) select(h.
 
 /* ---------- 键盘流 ---------- */
 const newOpen = ref(false), importOpen = ref(false)
+const chatOpen = ref(false)   // AI 对话窗口（浮动，不挡列表）
+async function chatChanged() { await reload(true); badge.refresh?.(true) }
 const dialogOpen = computed(() => newOpen.value || importOpen.value || batchOpen.value || !!ui.dialog || ui.search)
 useKeys({
   j: () => move(1), k: () => move(-1),
@@ -283,6 +286,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
         <span v-else-if="stat.total" class="badge green">待审已清零</span>
         <button v-if="stat.rejected && canAi && !pf" type="button" class="btn" :disabled="busy" @click="fixCases">AI 定点修改（{{ stat.rejected }}）</button>
         <button v-else-if="pf" type="button" class="btn" @click="tab = 'fix'">确认 AI 提案（{{ pf.proposals.length }}）</button>
+        <button v-if="completed && cases.length" type="button" class="btn" :class="{ primary: chatOpen }" title="用一句话提要求，AI 给出修改 / 新增 / 删除提案，确认后才生效" @click="chatOpen = !chatOpen">AI 对话</button>
         <router-link class="btn primary lg" :to="{ name: 'caselib', query: { project: project } }" title="已通过的正式用例进入用例库，可加入测试计划">用例库 / 加入计划</router-link>
         <TgDropdown label="⋯" :items="moreItems" />
       </template>
@@ -390,6 +394,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
       <div class="tiny muted">逐行乐观锁：被他人改过的行跳过；已通过锁定的用例须先解锁。</div>
     </TgDialog>
   </template>
+  <PointChat v-if="task" v-model="chatOpen" kind="cases" :tid="tid" :checked-ids="[...checked]" :current-id="tab === 'cases' ? sel : ''" :can-ai="canAi" :can-apply="canEdit" :can-delete="canDelete" @changed="chatChanged" @locate="id => { filter = 'all'; tab = 'cases'; select(id) }" />
 </template>
 <style scoped>
 .wb-all { gap: 10px; font-size: 12px; }
