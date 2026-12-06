@@ -3612,6 +3612,176 @@ async def clear_point_chat(request: Request, task_id: str) -> dict:
     return {"task_id": task_id, "cleared": cleared}
 
 
+# ---- 用例对话：与测试点对话同一套流程，提案确认后才落地 ----
+
+
+class CaseChatBody(BaseModel):
+    message: str
+    focus_uids: list[str] = []   # 提问时勾选（或当前打开）的用例：只有它们的全文会给模型，修改只针对它们
+
+
+@router.get("/api/v1/tasks/{task_id}/cases/chat")
+async def get_case_chat(request: Request, task_id: str) -> dict:
+    record = _task(request, task_id, "case.view")
+    return {"task_id": task_id, "messages": record.case_chat}
+
+
+@router.post("/api/v1/tasks/{task_id}/cases/chat")
+async def case_chat(request: Request, task_id: str, body: CaseChatBody) -> dict:
+    """用例对话：把用户的一句话连同需求、用例与此前对话交给模型，返回回复与提案。
+    提案只是建议，不改动用例；经 /cases/chat/apply 确认后才落地。"""
+    from app.agents.quality import run_case_chat
+
+    record = _case_task(request, task_id, "case.ai")
+    message = body.message.strip()
+    if not message:
+        raise HTTPException(status_code=400, detail="请输入要求")
+    if len(message) > 4000:
+        raise HTTPException(status_code=400, detail="一次输入不超过 4000 字")
+    _ai_ctx(request, record)
+    cases = record.result.get("cases") or []
+    known = {str(c.get("uid") or ""): str(c.get("case_id")) for c in cases}
+    focus = [u for u in dict.fromkeys(body.focus_uids) if u in known]
+    ctx = record.context or {}
+    try:
+        outcome = await run_case_chat(request.app.state.llm, ctx.get("requirement", ""), cases, record.case_reviews,
+                                      record.case_chat, message, focus,
+                                      request.app.state.templates.get(ctx.get("template_id")), ctx.get("model"))
+    except (MissingAPIKeyError, AllModelsFailedError, LLMOutputError) as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    reply = outcome["reply"] or ("已按要求给出提案，请逐条确认。" if outcome["ops"] else "没有需要改动的内容。")
+    answer = {"id": uuid.uuid4().hex[:10], "role": "assistant", "text": reply, "at": now, "ops": outcome["ops"],
+              "dropped": outcome["dropped"], "model_name": outcome.get("model_name"),
+              "full": outcome["full"], "total": outcome["total"]}
+    record.case_chat = [*record.case_chat,
+                        {"id": uuid.uuid4().hex[:10], "role": "user", "text": message, "at": now, "by": _operator(request),
+                         "focus_ids": [known[u] for u in focus]},
+                        answer][-_POINT_CHAT_KEEP:]
+    request.app.state.tasks.save(record)
+    request.state.audit_detail = f"提案 {len(outcome['ops'])} 条"
+    logger.info("任务 {} 用例对话：提案 {} 条，丢弃 {} 条（全文 {} / {}）", task_id, len(outcome["ops"]),
+                len(outcome["dropped"]), outcome["full"], outcome["total"])
+    return {"task_id": task_id, "message": answer, "messages": record.case_chat}
+
+
+@router.post("/api/v1/tasks/{task_id}/cases/chat/apply")
+async def apply_case_chat(request: Request, task_id: str, body: PointChatApplyBody) -> dict:
+    """确认用例对话提案：应用或忽略所选项。修改记 ai_fix 版本并回到待评审（草稿仍是草稿），与 AI 定点修改确认后的口径一致；
+    删除入回收站（需「删除项目内数据」权限）；新增以待评审落地。提案给出后用例又变过（被改过、被删、已通过锁定）的
+    标为已失效并跳过，不覆盖别人的改动。"""
+    from app.agents import GenerationResult
+    from app.agents.quality import _strip_case
+    from app.agents.service import _renumber
+    from app.recycle import add_to_bin
+    from app.tasks.points import clear_reject_fields
+    from app.templates import TestCase
+    from app.versions import case_entities, ensure_versions, record_version
+
+    record = _case_task(request, task_id, "case.edit")
+    msg = next((m for m in record.case_chat if m.get("id") == body.msg_id and m.get("role") == "assistant"), None)
+    if msg is None:
+        raise HTTPException(status_code=404, detail="对话记录不存在，可能已被清空")
+    if body.action not in ("apply", "reject"):
+        raise HTTPException(status_code=400, detail="action 只能是 apply 或 reject")
+    chosen = [o for o in msg.get("ops") or [] if o["op_id"] in set(body.op_ids) and o.get("status") == "pending"]
+    if not chosen:
+        raise HTTPException(status_code=400, detail="没有待确认的提案")
+    operator = _operator(request)
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    store = request.app.state.tasks
+    skipped: list[dict] = []
+    applied: list[str] = []
+    if body.action == "reject":
+        for o in chosen:
+            o.update(status="rejected", by=operator, at=now)
+        store.save(record)
+        request.state.audit_detail = f"忽略 {len(chosen)} 条"
+        return {"task_id": task_id, "applied": [], "skipped": [], "message": msg, "messages": record.case_chat}
+
+    if any(o["op"] == "delete" for o in chosen):
+        _require_delete(request)
+    cases: list[dict] = list(record.result["cases"])
+    ensure_versions(task_id, "case", case_entities(cases), by=record.created_by)  # 存量打底
+    by_uid = {str(c.get("uid") or ""): c for c in cases}
+    titles = {str(c.get("title", "")).strip() for c in cases}
+    diff: list[dict] = []
+    additions: list[dict] = []
+    add_ops: list[dict] = []
+    deleted_any = False
+    for o in chosen:
+        if o["op"] == "add":
+            if o["title"] in titles:
+                o.update(status="stale", note="已有同名用例", at=now)
+                skipped.append({"op_id": o["op_id"], "case_id": "", "reason": "已有同名用例"})
+                continue
+            titles.add(o["title"])
+            additions.append(dict(o["after"]))
+            add_ops.append(o)
+            continue
+        origin = by_uid.get(o["uid"])
+        state = record.case_reviews.get(o["uid"]) or {}
+        why = ("用例已不存在" if origin is None
+               else "用例已通过锁定" if state.get("locked") or state.get("status") == "approved"
+               else "提案给出后用例又被改过" if int(origin.get("version", 1)) != o.get("base_version") else "")
+        if why:
+            o.update(status="stale", note=why, at=now)
+            skipped.append({"op_id": o["op_id"], "case_id": o.get("case_id", ""), "reason": why})
+            continue
+        reason = f"AI 对话：{o.get('reason') or ('按要求修改' if o['op'] == 'modify' else '按要求删除')}"
+        if o["op"] == "modify":
+            updated = TestCase.model_validate({**origin, **o["after"], "version": int(origin.get("version", 1)) + 1}).model_dump()
+            cases[cases.index(origin)] = updated
+            by_uid[o["uid"]] = updated
+            record_version(task_id, "case", o["uid"], "ai_fix", dict(updated), by=operator, reason=reason)
+            state = record.case_reviews.setdefault(o["uid"], {"status": "pending", "comment": "", "reject_count": 0, "locked": False})
+            if state.get("status") != "draft":   # 草稿仍是草稿；其余回到待评审，驳回意见随之清掉
+                state.update(status="pending", locked=False)
+            clear_reject_fields(state)
+            state.update(fields=[], steps=[])
+            diff.append({"case_id": origin.get("case_id"), "action": "modify", "before": _strip_case(origin), "after": _strip_case(updated)})
+        else:
+            add_to_bin(task_id, "case", o["uid"], f"{origin.get('case_id', '')} {origin.get('title', '')}",
+                       {"case": origin, "review": dict(state)}, by=operator)
+            cases.remove(origin)
+            by_uid.pop(o["uid"], None)
+            record.case_reviews.pop(o["uid"], None)
+            deleted_any = True
+            diff.append({"case_id": origin.get("case_id"), "action": "delete", "before": _strip_case(origin)})
+        o.update(status="applied", by=operator, at=now)
+        applied.append(o["op_id"])
+    if diff:
+        result = GenerationResult.model_validate({**record.result, "cases": cases})
+        if deleted_any or any(d["action"] == "modify" and d["before"].get("module") != d["after"].get("module") for d in diff):
+            _renumber(result.cases)   # 删除或换模块后编号随模块重排（审核状态跟随 uid）
+        record.result = result.model_dump()
+        record.files_dirty = True
+    if additions:
+        added = _append_cases(request, record, additions, "ai_fix", "ai_fix", "AI 对话新增")
+        for c, o in zip(added, add_ops):
+            record.case_reviews[c["uid"]]["status"] = "pending"   # AI 出的、人确认过的新增直接进待评审，不用再手动提交
+            diff.append({"case_id": c.get("case_id"), "action": "add", "after": _strip_case(c)})
+            o.update(status="applied", by=operator, at=now, uid=c["uid"], case_id=c.get("case_id"))
+            applied.append(o["op_id"])
+    if diff:
+        record.fix_log.append({"kind": "cases", "source": "chat", "at": now, "by": operator, "diff": diff, "rejected_proposals": 0})
+    store.save(record)
+    request.state.audit_detail = f"应用 {len(applied)} 条，失效跳过 {len(skipped)} 条"
+    logger.info("任务 {} 用例对话提案确认：应用 {} 条，失效跳过 {} 条", task_id, len(applied), len(skipped))
+    return {"task_id": task_id, "applied": applied, "skipped": skipped, "message": msg, "messages": record.case_chat}
+
+
+@router.delete("/api/v1/tasks/{task_id}/cases/chat")
+async def clear_case_chat(request: Request, task_id: str) -> dict:
+    """清空用例对话记录（已应用的改动不受影响，仍在版本历史里）。"""
+    record = _task(request, task_id, "case.ai")
+    cleared = len(record.case_chat)
+    record.case_chat = []
+    request.app.state.tasks.save(record)
+    request.state.audit_detail = f"清空 {cleared} 条"
+    return {"task_id": task_id, "cleared": cleared}
+
+
 @router.post("/api/v1/tasks/{task_id}/points/gap-check")
 async def gap_check_points(request: Request, task_id: str) -> dict:
     """查漏补缺（需求七~十/五十七）：独立查漏 Agent 输出覆盖矩阵，只新增不改存量。"""
