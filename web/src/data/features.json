@@ -1132,8 +1132,8 @@
 "domain_name": "用例评审与用例库",
 "no": "7.7",
 "name": "表格导入",
-"entry": "POST …/cases/import/preview、POST …/cases/import/confirm、GET /api/v1/cases/import-template",
-"desc": "Excel / CSV / XMind / 禅道导出解析、逐行校验、确认导入为草稿"
+"entry": "用例工作台「导入」/ 任务列表「导入用例」；POST …/cases/import/preview、POST …/cases/import/confirm（任务或项目）、GET /api/v1/cases/import-template",
+"desc": "Excel / CSV / XMind / 禅道导出解析、逐行校验、确认导入为草稿；可直接导入到项目，确认时自动新建用例集；预览时识别归属的项目模块，逐组确认或改选，未识别的可一键建进模块树"
 },
 {
 "domain": "07",
