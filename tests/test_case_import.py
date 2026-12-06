@@ -219,3 +219,17 @@ def test_终稿不合法原因可读():
                             "steps": [{"action": "a", "expected": "b"}]}], lambda: "u")
     assert plan["invalid"] == ["第 1 条「没步骤」：步骤至少要有一步", "第 2 条「动作为空」：步骤第 1 步操作测试步骤不能为空",
                                "第 3 条「优先级错」：优先级只能是 P0 / P1 / P2 / P3"]
+
+
+def test_zentao_export_extra_columns_not_mistaken(tmp_path):
+    """禅道导出的统计列与执行结果列排在内容列前面时，也不能被当成用例编号 / 关键词 / 预期结果。"""
+    path = tmp_path / "禅道.csv"
+    path.write_text(
+        '"S","R","B","结果","实际情况","用例编号","所属模块","用例标题","步骤","预期","关键词","优先级"\n'
+        '"3","40","0","通过","1. \n2. ","145488","/游戏/百家乐(#12)","切桌后玩法保持","1. 下注\n2. 切桌","1. 下注成功\n2. 玩法不变","功能用例","2"\n',
+        encoding="utf-8-sig",
+    )
+    [case] = parse_cases_file(path)
+    assert case["case_id"] == "145488" and case["keywords"] == "功能用例" and case["module"] == "游戏/百家乐"
+    assert case["priority"] == "P1"
+    assert case["steps"] == [{"action": "下注", "expected": "下注成功"}, {"action": "切桌", "expected": "玩法不变"}]

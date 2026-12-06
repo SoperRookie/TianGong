@@ -2702,15 +2702,26 @@ class ManualTaskBody(BaseModel):
 @router.post("/api/v1/projects/{name}/manual-task")
 async def create_manual_task(request: Request, name: str, body: ManualTaskBody) -> dict:
     """人工用例集：不经 AI 的用例容器任务（人工新增 / Excel 导入的落脚点），用例以草稿进入评审流。"""
+    record = _new_manual_task(request, name, body.title, body.template_id)
+    return {"task_id": record.task_id, "status": record.status, "project": name, "title": record.sources[0]}
+
+
+def _manual_task_guard(request: Request, name: str, template_id: str | None):
+    """人工用例集的前置校验：项目写权限、项目存在、模板存在；返回模板。"""
     _require_project(request, name, "case.edit")
     if request.app.state.projects.get(name) is None:
         raise HTTPException(status_code=404, detail=f"项目不存在: {name}")
-    template = request.app.state.templates.get(body.template_id)
+    template = request.app.state.templates.get(template_id)
     if template is None:
-        raise HTTPException(status_code=404, detail=f"模板不存在: {body.template_id}")
+        raise HTTPException(status_code=404, detail=f"模板不存在: {template_id}")
+    return template
+
+
+def _new_manual_task(request: Request, name: str, title: str | None, template_id: str | None) -> TaskRecord:
+    template = _manual_task_guard(request, name, template_id)
     store = request.app.state.tasks
     task_id, task_dir = store.new_task_dir()
-    title = (body.title or "人工用例集").strip()[:80]
+    title = (title or "人工用例集").strip()[:80] or "人工用例集"
     record = TaskRecord(
         task_id=task_id, status="completed", sources=[title], created_by=_operator(request),
         result={"cases": [], "passed": True, "review_rounds": 0, "unresolved": [], "blind_spots": [],
@@ -2720,7 +2731,7 @@ async def create_manual_task(request: Request, name: str, body: ManualTaskBody) 
     )
     store.save(record)
     logger.info("项目 {} 创建人工用例集 {}（{}）", name, task_id, title)
-    return {"task_id": task_id, "status": record.status, "project": name, "title": title}
+    return record
 
 
 class TaskProjectBody(BaseModel):
@@ -2899,12 +2910,12 @@ async def copy_case(request: Request, task_id: str, uid: str) -> dict:
     return {"task_id": task_id, "case": case, "cases": record.result["cases"]}
 
 
-def _validate_import_rows(record: TaskRecord, parsed: list[dict]) -> list[dict]:
+def _validate_import_rows(existing_titles: set[str], parsed: list[dict]) -> list[dict]:
     """逐行校验：标题/步骤必填、优先级合法、文件内与任务内标题重复、模块缺省——错误行不得静默导入。
+    existing_titles 为目标任务里已有的用例标题；导入到新建的用例集时为空集。
     步骤缺预期只给警告（历史用例多有简化，导入后可在用例维护中补充），不阻止导入。"""
     from app.templates.default import TestCase
 
-    existing_titles = {str(c.get("title", "")).strip() for c in record.result.get("cases", [])}
     seen: dict[str, str] = {}
     rows = []
     multi = len({raw.get("_file") for raw in parsed}) > 1
@@ -2945,26 +2956,113 @@ def _validate_import_rows(record: TaskRecord, parsed: list[dict]) -> list[dict]:
                 TestCase.model_validate({**case, "case_id": "TC-X-001"})
             except Exception as e:
                 errors.append(f"字段不合法: {str(e).splitlines()[0][:80]}")
-        rows.append({"row": row_no, "file": file_name, "case": case, "errors": errors, "warnings": warnings})
+        rows.append({"row": row_no, "file": file_name, "case": case, "errors": errors, "warnings": warnings,
+                     "source_module": str(raw.get("module", "")).strip()})
     return rows
 
 
-@router.post("/api/v1/tasks/{task_id}/cases/import/preview")
-async def import_cases_preview(
-    request: Request, task_id: str,
-    files: list[UploadFile] = File(default=[]), file: UploadFile | None = File(default=None),
-) -> dict:
-    """Excel 导入第 1~4 步：上传 → 解析 → 预览 → 逐行校验（Excel / CSV / XMind）。
+def _import_module_groups(request: Request, project: str | None, rows: list[dict]) -> tuple[list[dict], list[str]]:
+    """识别导入用例归属的项目模块：按文件里的模块名分组，逐组对到项目模块树上给出建议；文件里没写模块的按标题猜。
+    每行写入 group（分组键），返回（分组清单, 项目模块路径清单）。建议只是预填，归属以确认导入时提交的为准。"""
+    from app.knowledge.importers import guess_module_from_title, match_module
 
-    支持一次选多个文件：逐个解析后合并预览，行号按文件内计，标题重复校验跨文件生效。
+    mstore = request.app.state.modules
+    nodes = [{"name": m["name"], "path": mstore.path(m["module_id"])} for m in mstore.list(project)] if project else []
+    groups: dict[str, dict] = {}
+    for r in rows:
+        source = r["source_module"]
+        if source:
+            key = source
+            suggested, match = match_module(source, nodes)
+        else:  # 没写模块：按标题猜，同一猜测结果的归一组
+            suggested = guess_module_from_title(r["case"]["title"], nodes)
+            match = "title" if suggested else "none"
+            key = f"::{suggested}"
+        g = groups.setdefault(key, {"key": key, "source": source, "suggested": suggested, "match": match,
+                                    "count": 0, "valid": 0, "titles": []})
+        g["count"] += 1
+        g["valid"] += 0 if r["errors"] else 1
+        if len(g["titles"]) < 3:
+            g["titles"].append(r["case"]["title"])
+        r["group"] = key
+    return list(groups.values()), sorted(n["path"] for n in nodes)
+
+
+def _apply_module_map(request: Request, project: str | None, rows: list[dict], module_map: dict[str, str] | None,
+                      create_modules: list[str] | None = None,
+                      create_paths: dict[str, str] | None = None) -> tuple[int, int]:
+    """按确认的归属改写用例模块，返回（改写的行数, 新建的模块数）。
+
+    module_map 为 分组键 → 项目模块路径，空串表示保留文件里的模块名；目标必须是项目模块树里现有的模块。
+    create_modules 为要建进模块树的分组键：按文件里的模块路径逐级补建（已有的层级复用），该组用例归到建出来的模块。
+    create_paths 为 分组键 → 人工改过的新建路径（用 / 分层级），给了就按它建而不按文件里的路径；
+    文件里模块名本身带 / 的（禅道导出分不清层级）或没写模块的组靠它指定。
+    建模块需要「维护版本与模块」权限；所有检查都在动手建之前做完，任何一项不过就什么都不建。
     """
+    from app.projects import MODULE_MAX_DEPTH, ProjectError, check_name
+
+    module_map = dict(module_map or {})
+    mstore = request.app.state.modules
+    valid = {mstore.path(m["module_id"]) for m in mstore.list(project)} if project else set()
+    bad = sorted({t for t in module_map.values() if t and t not in valid})
+    if bad:
+        raise HTTPException(status_code=400, detail=f"归属的模块不在项目模块树里：{'、'.join(bad[:3])}")
+
+    importable = {r.get("group") for r in rows if not r["errors"]}  # 整组都是错误行的不建
+    sources = {r.get("group"): r["source_module"] for r in rows}
+    to_create: dict[str, list[str]] = {}
+    create_paths = {k: str(v or "").strip() for k, v in (create_paths or {}).items()}
+    for key in dict.fromkeys([*(create_modules or []), *[k for k, v in create_paths.items() if v]]):
+        if key not in importable:
+            continue
+        source = create_paths.get(key) or sources.get(key)
+        if not source:
+            raise HTTPException(status_code=400, detail="文件里没写模块的用例要新建模块，请填写新建路径，或改选已有模块")
+        segs = [seg.strip() for seg in source.split("/") if seg.strip()]
+        if not segs:
+            raise HTTPException(status_code=400, detail=f"新建路径「{source}」无效，请填写模块名，多级用 / 分隔")
+        if len(segs) > MODULE_MAX_DEPTH:
+            raise HTTPException(status_code=400, detail=f"模块「{source}」有 {len(segs)} 级，模块树最多 {MODULE_MAX_DEPTH} 级，请改选已有模块")
+        try:
+            for seg in segs:
+                check_name(seg, "模块名称", 60)
+        except ProjectError as e:
+            raise HTTPException(status_code=400, detail=f"模块「{source}」无法新建：{e}")
+        to_create[key] = segs
+    if to_create:
+        if not project:
+            raise HTTPException(status_code=400, detail="任务未归属项目，无法新建模块")
+        if not _has_perm(request, "version.manage"):
+            raise HTTPException(status_code=403, detail="新建模块需要「维护版本与模块」权限，请联系项目管理员建好模块后再归属，或保留文件里的模块名导入")
+
+    created = 0
+    for key, segs in to_create.items():
+        parent_id = None
+        for seg in segs:
+            node = next((m for m in mstore.list(project) if m["parent_id"] == parent_id and m["name"] == seg), None)
+            if node is None:
+                node = mstore.create(project, seg, parent_id=parent_id, created_by=_operator(request))
+                created += 1
+            parent_id = node["module_id"]
+        module_map[key] = mstore.path(parent_id)
+
+    changed = 0
+    for r in rows:
+        target = module_map.get(r.get("group", ""))
+        if target and r["case"]["module"] != target:
+            r["case"] = {**r["case"], "module": target}
+            changed += 1
+    return changed, created
+
+
+async def _import_preview(request: Request, uploads: list[UploadFile], save_key: str,
+                          existing_titles: set[str], owner: dict, project: str | None) -> dict:
+    """导入第 1~4 步的公共部分：逐个解析上传文件、合并逐行校验、缓存预览（30 分钟）。owner 记预览归属（任务或项目）。"""
     import asyncio
 
     from app.knowledge.importers import CaseImportError, parse_cases_file
 
-    record = _case_task(request, task_id)
-    uploads = _upload_list(files, file, "要导入的文件")
-    save_dir = request.app.state.tasks.output_dir / "_imports" / task_id
+    save_dir = request.app.state.tasks.output_dir / "_imports" / save_key
     max_bytes = get_settings().max_upload_size_mb * 1024 * 1024
     parsed: list[dict] = []
     names: list[str] = []
@@ -2980,20 +3078,53 @@ async def import_cases_preview(
         names.append(name)
         for i, raw in enumerate(items, 1):
             parsed.append({**raw, "_file": name, "_row": i})
-    rows = _validate_import_rows(record, parsed)
+    rows = _validate_import_rows(existing_titles, parsed)
+    groups, project_modules = _import_module_groups(request, project, rows)
     token = uuid.uuid4().hex[:16]
     now = datetime.now(timezone.utc)
     for k in [k for k, v in _IMPORT_CACHE.items() if (now - v["at"]).total_seconds() > 1800]:
         _IMPORT_CACHE.pop(k, None)
-    _IMPORT_CACHE[token] = {"task_id": task_id, "rows": rows, "at": now, "by": _operator(request)}
+    _IMPORT_CACHE[token] = {**owner, "rows": rows, "at": now, "by": _operator(request)}
     return {"token": token, "filename": "、".join(names), "files": names, "rows": rows,
+            "module_groups": groups, "project_modules": project_modules,
+            "can_create_modules": bool(project) and _has_perm(request, "version.manage"),
             "total": len(rows), "errors": sum(1 for r in rows if r["errors"]),
             "warnings": sum(1 for r in rows if r["warnings"] and not r["errors"])}
+
+
+def _import_rows_to_add(rows: list[dict], only_valid: bool) -> tuple[list[dict], int]:
+    """确认导入前的把关：有错误行须显式只导有效行；返回（可导入用例, 跳过行数）。"""
+    bad = [r for r in rows if r["errors"]]
+    if bad and not only_valid:
+        raise HTTPException(status_code=400, detail=f"{len(bad)} 行存在错误，请修正后重新上传，或选择「只导入无错误行」")
+    good = [r["case"] for r in rows if not r["errors"]]
+    if not good:
+        raise HTTPException(status_code=400, detail="没有可导入的有效行")
+    return good, len(bad)
+
+
+@router.post("/api/v1/tasks/{task_id}/cases/import/preview")
+async def import_cases_preview(
+    request: Request, task_id: str,
+    files: list[UploadFile] = File(default=[]), file: UploadFile | None = File(default=None),
+) -> dict:
+    """Excel 导入第 1~4 步：上传 → 解析 → 预览 → 逐行校验（Excel / CSV / XMind）。
+
+    支持一次选多个文件：逐个解析后合并预览，行号按文件内计，标题重复校验跨文件生效。
+    """
+    record = _case_task(request, task_id)
+    uploads = _upload_list(files, file, "要导入的文件")
+    existing = {str(c.get("title", "")).strip() for c in record.result.get("cases", [])}
+    return await _import_preview(request, uploads, task_id, existing, {"task_id": task_id},
+                                 (record.context or {}).get("project"))
 
 
 class ImportConfirmBody(BaseModel):
     token: str
     only_valid: bool = False  # 有错误行时必须显式选择「只导入无错误行」，否则拒绝（错误禁止静默导入）
+    module_map: dict[str, str] | None = None  # 确认的模块归属：分组键 → 项目模块路径，空串保留文件里的模块名
+    create_modules: list[str] = []            # 要按文件里的模块路径建进项目模块树的分组键（需「维护版本与模块」权限）
+    create_paths: dict[str, str] = {}         # 分组键 → 人工改过的新建路径（/ 分层级），给了就按它建
 
 
 @router.post("/api/v1/tasks/{task_id}/cases/import/confirm")
@@ -3003,18 +3134,54 @@ async def import_cases_confirm(request: Request, task_id: str, body: ImportConfi
     cached = _IMPORT_CACHE.get(body.token)
     if not cached or cached["task_id"] != task_id:
         raise HTTPException(status_code=404, detail="预览已过期或不属于该任务，请重新上传")
-    rows = cached["rows"]
-    bad = [r for r in rows if r["errors"]]
-    if bad and not body.only_valid:
-        raise HTTPException(status_code=400, detail=f"{len(bad)} 行存在错误，请修正后重新上传，或选择「只导入无错误行」")
-    good = [r["case"] for r in rows if not r["errors"]]
-    if not good:
-        raise HTTPException(status_code=400, detail="没有可导入的有效行")
+    _import_rows_to_add(cached["rows"], body.only_valid)  # 先把关，不过就不建模块
+    remapped, created = _apply_module_map(request, (record.context or {}).get("project"), cached["rows"],
+                                          body.module_map, body.create_modules, body.create_paths)
+    good, skipped = _import_rows_to_add(cached["rows"], body.only_valid)
     added = _append_cases(request, record, good, "import", "import", f"Excel 导入（{len(good)} 条）")
     _IMPORT_CACHE.pop(body.token, None)
-    request.state.audit_detail = f"导入 {len(added)} 条，跳过 {len(bad)} 行"
-    logger.info("任务 {} 导入用例 {} 条（跳过错误行 {}）", task_id, len(added), len(bad))
-    return {"task_id": task_id, "imported": len(added), "skipped": len(bad), "cases": record.result["cases"]}
+    request.state.audit_detail = (f"导入 {len(added)} 条，跳过 {skipped} 行" + (f"，{remapped} 行归属到项目模块" if remapped else "")
+                                  + (f"，新建 {created} 个模块" if created else ""))
+    logger.info("任务 {} 导入用例 {} 条（跳过错误行 {}）", task_id, len(added), skipped)
+    return {"task_id": task_id, "imported": len(added), "skipped": skipped, "modules_created": created,
+            "cases": record.result["cases"]}
+
+
+@router.post("/api/v1/projects/{name}/cases/import/preview")
+async def import_project_cases_preview(
+    request: Request, name: str,
+    files: list[UploadFile] = File(default=[]), file: UploadFile | None = File(default=None),
+) -> dict:
+    """直接导入到项目（历史用例迁移）：不需要先建任务，上传即解析预览；确认时自动建一个用例集承接。"""
+    _manual_task_guard(request, name, None)
+    uploads = _upload_list(files, file, "要导入的文件")
+    return await _import_preview(request, uploads, f"project-{uuid.uuid4().hex[:8]}", set(), {"project": name}, name)
+
+
+class ProjectImportConfirmBody(ImportConfirmBody):
+    title: str = ""                  # 用例集名称，缺省取文件名
+    template_id: str | None = None
+
+
+@router.post("/api/v1/projects/{name}/cases/import/confirm")
+async def import_project_cases_confirm(request: Request, name: str, body: ProjectImportConfirmBody) -> dict:
+    """直接导入到项目的确认步：先把关（预览有效、有可导入行、模板存在），再新建用例集并落库，失败不留空用例集。"""
+    _manual_task_guard(request, name, body.template_id)
+    cached = _IMPORT_CACHE.get(body.token)
+    if not cached or cached.get("project") != name:
+        raise HTTPException(status_code=404, detail="预览已过期或不属于该项目，请重新上传")
+    _import_rows_to_add(cached["rows"], body.only_valid)  # 先把关，不过就不建模块、不建用例集
+    remapped, created = _apply_module_map(request, name, cached["rows"], body.module_map, body.create_modules, body.create_paths)
+    good, skipped = _import_rows_to_add(cached["rows"], body.only_valid)
+    record = _new_manual_task(request, name, body.title or "导入用例集", body.template_id)
+    added = _append_cases(request, record, good, "import", "import", f"Excel 导入（{len(good)} 条）")
+    _IMPORT_CACHE.pop(body.token, None)
+    request.state.audit_detail = (f"新建用例集「{record.sources[0]}」，导入 {len(added)} 条，跳过 {skipped} 行"
+                                  + (f"，{remapped} 行归属到项目模块" if remapped else "")
+                                  + (f"，新建 {created} 个模块" if created else ""))
+    logger.info("项目 {} 导入用例 {} 条到新用例集 {}（跳过错误行 {}）", name, len(added), record.task_id, skipped)
+    return {"task_id": record.task_id, "project": name, "title": record.sources[0],
+            "imported": len(added), "skipped": skipped, "modules_created": created}
 
 
 @router.get("/api/v1/cases/import-template")

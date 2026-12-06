@@ -279,12 +279,28 @@ def _parse_csv(path: Path) -> list[dict]:
     return _rows_to_cases(_table_rows(path), path.name)
 
 
+# 禅道「导出用例」里不属于用例内容的列：执行情况、统计数（B 缺陷数 / R 执行次数 / S 步骤数）与管理信息。
+# 按包含关系匹配会把它们错认成用例字段（「结果」→ 预期结果、「R」→ keywords、「S」→ case_id），一律不导入。
+_ZENTAO_SKIP_HEADERS = {
+    "所属产品", "相关需求", "实际情况", "用例类型", "适用阶段", "用例状态", "B", "R", "S", "结果",
+    "由谁创建", "创建日期", "最后修改者", "修改日期", "用例版本", "相关用例",
+}
+
+
+def _header_field(header: str) -> str:
+    """表头 → 用例字段。禅道的非内容列与单字符列头不参与模糊匹配。"""
+    header = str(header).strip()
+    if header in _ZENTAO_SKIP_HEADERS or len(header) < 2:
+        return "custom"
+    return _map_canonical(header)
+
+
 def _rows_to_cases(rows: list[list[str]], filename: str) -> list[dict]:
     rows = [r for r in rows if any(str(c).strip() for c in r)]
     if not rows:
         raise CaseImportError(f"{filename} 内容为空")
     headers = [str(h).strip() for h in rows[0]]
-    mapping = {i: _map_canonical(h) for i, h in enumerate(headers) if h}
+    mapping = {i: _header_field(h) for i, h in enumerate(headers) if h}
     if "title" not in mapping.values():
         raise CaseImportError(
             f"{filename} 表头未识别到用例标题列（首行表头: {[h for h in headers if h]}）"
@@ -299,8 +315,8 @@ def _rows_to_cases(rows: list[list[str]], filename: str) -> list[dict]:
         if not record.get("title"):
             continue
         record["priority"] = normalize_priority(record.get("priority", ""))
-        if record.get("module"):  # 禅道模块导出为「/父模块/子模块」路径：去掉首尾斜杠
-            record["module"] = record["module"].strip().strip("/").strip()
+        if record.get("module"):  # 禅道模块导出为「/父模块/子模块(#12)」路径：去掉首尾斜杠与末尾的模块 ID
+            record["module"] = re.sub(r"\(#\d+\)\s*$", "", record["module"].strip()).strip("/").strip()
         record["steps"] = _pair_steps(record.pop("steps", ""), record.pop("expected", ""))
         cases.append(record)
     if not cases:
@@ -407,3 +423,64 @@ def _walk_topic(topic: dict, module_path: list[str], cases: list[dict], depth: i
         return
     for child in children:
         _walk_topic(child, module_path + [title], cases, depth + 1)
+
+
+# ---- 导入时识别用例归属的项目模块 ----
+
+_MODULE_SEP_RE = re.compile(r"\s*[/\\›>＞\-—]+\s*")
+
+
+def _module_parts(text: str) -> list[str]:
+    return [seg.strip().lower() for seg in _MODULE_SEP_RE.split(str(text or "")) if seg.strip()]
+
+
+def match_module(source: str, nodes: list[dict]) -> tuple[str, str]:
+    """把文件里的模块名对到项目模块树上，返回（项目模块路径, 识别方式）；对不上返回 ("", "none")。
+
+    nodes 为 [{"name", "path"}]。识别方式由准到松：
+    exact 路径一致或是其末段；name 末级名称一致；parent 只对上了上级模块；fuzzy 名称相近（包含或相似度 ≥ 0.75）。
+    """
+    from difflib import SequenceMatcher
+
+    parts = _module_parts(source)
+    if not parts or not nodes:
+        return "", "none"
+    indexed = [(n["path"], _module_parts(n["path"])) for n in nodes if n.get("path")]
+    indexed = [(path, segs) for path, segs in indexed if segs]
+
+    def best(cands: list[tuple[str, list[str]]]) -> str:
+        # 同名多处时取与来源共有层级最多的，其次取层级最浅的
+        return max(cands, key=lambda c: (len(set(c[1]) & set(parts)), -len(c[1])))[0]
+
+    hit = [c for c in indexed if c[1][-len(parts):] == parts]
+    if hit:
+        return best(hit), "exact"
+    hit = [c for c in indexed if c[1][-1] == parts[-1]]
+    if hit:
+        return best(hit), "name"
+    for seg in reversed(parts[:-1]):
+        hit = [c for c in indexed if c[1][-1] == seg]
+        if hit:
+            return best(hit), "parent"
+    leaf = parts[-1]
+    scored = []
+    for path, segs in indexed:
+        name = segs[-1]
+        if min(len(name), len(leaf)) >= 2 and (name in leaf or leaf in name):
+            scored.append((0.9 + min(len(name), len(leaf)) / 100, path))
+        else:
+            ratio = SequenceMatcher(None, leaf, name).ratio()
+            if ratio >= 0.75:
+                scored.append((ratio, path))
+    if scored:
+        return max(scored)[1], "fuzzy"
+    return "", "none"
+
+
+def guess_module_from_title(title: str, nodes: list[dict]) -> str:
+    """文件里没写模块时，按标题里出现的项目模块名猜归属：取名称最长、层级最深的那个；猜不出返回空串。"""
+    text = str(title or "").lower()
+    hits = [n for n in nodes if len(str(n.get("name", ""))) >= 2 and str(n["name"]).lower() in text]
+    if not hits:
+        return ""
+    return max(hits, key=lambda n: (len(n["name"]), n["path"].count("/")))["path"]

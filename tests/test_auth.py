@@ -621,6 +621,15 @@ async def test_自定义角色_分级勾选权限_全局生效_防越权(client,
     assert (await client.post("/api/v1/projects/外包项目/manual-task", headers=w1, json={"title": "手工"})).status_code == 200
     r = await client.post("/api/v1/requirements", headers=w1, data={"project": "外包项目", "title": "需求", "text": "原文"})
     assert r.status_code == 403 and "外包测试" in r.json()["detail"] and "需求" in r.json()["detail"]
+    # 导入时把未识别的模块建进模块树要「维护版本与模块」：没勾的预览里标明不可建，硬提交 403 且什么都不建；不建模块照常能导
+    csv = '"所属模块","用例标题","步骤","预期"\n"/报表(#7)","导出报表","1. 导出","1. 成功"\n'.encode("utf-8-sig")
+    pv = (await client.post("/api/v1/projects/外包项目/cases/import/preview", headers=w1, files={"files": ("a.csv", csv, "text/csv")})).json()
+    assert pv["can_create_modules"] is False
+    r = await client.post("/api/v1/projects/外包项目/cases/import/confirm", headers=w1, json={"token": pv["token"], "create_modules": ["报表"]})
+    assert r.status_code == 403 and "维护版本与模块" in r.json()["detail"]
+    assert (await client.get("/api/v1/projects/外包项目/modules", headers=admin)).json()["tree"] == []
+    r = await client.post("/api/v1/projects/外包项目/cases/import/confirm", headers=w1, json={"token": pv["token"]})
+    assert r.status_code == 200 and r.json()["imported"] == 1 and r.json()["modules_created"] == 0
     assert (await client.get("/api/v1/roles", headers=w1)).status_code == 403
     # 改角色权限立即生效（不用重新登录）
     r = await client.put(f"/api/v1/roles/{key}", headers=admin, json={
