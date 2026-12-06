@@ -10,7 +10,7 @@ import re
 import secrets
 from datetime import datetime, timezone
 
-from app.permissions import ADMIN_ROLE, ALL_ACTIONS, LEVELS, PRESET_ROLES, action_level, level_allows
+from app.permissions import ADMIN_ROLE, ALL_ACTIONS, LEVELS, PRESET_ROLES, action_level, expand_permissions, level_allows
 
 
 class RoleError(ValueError):
@@ -38,6 +38,11 @@ class RoleStore:
         cur = self._roles.get(ADMIN_ROLE)
         if cur is None or set(cur.get("permissions") or []) != set(admin["permissions"]):
             self._put({**(cur or {"builtin": True, "created_at": _now(), "created_by": None}), **admin})
+        # 自带权限补齐：已有角色勾了「产品线维护」的，补上新建 / 删除项目，角色页上看到的与实际生效的一致
+        for r in list(self._roles.values()):
+            full = sorted(expand_permissions(r.get("permissions") or []))
+            if r["key"] != ADMIN_ROLE and full != sorted(r.get("permissions") or []):
+                self._put({**r, "permissions": full})
 
     def _put(self, role: dict) -> None:
         self._roles[role["key"]] = role
@@ -70,7 +75,7 @@ class RoleStore:
         if not r:
             return frozenset()
         level = self.level_of(key)
-        return frozenset(p for p in r["permissions"] if p in ALL_ACTIONS and level_allows(level, p))
+        return frozenset(p for p in expand_permissions(r["permissions"]) if p in ALL_ACTIONS and level_allows(level, p))
 
     # ---- 维护 ----
     def _clean(self, name: str | None, permissions, level: str, exclude: str | None = None) -> tuple[str, list[str]]:
@@ -83,7 +88,7 @@ class RoleStore:
             raise RoleError("角色名称不超过 30 字，且不含尖括号、引号与反斜杠")
         if any(r["name"] == name and r["key"] != exclude for r in self._roles.values()):
             raise RoleError(f"角色已存在: {name}")
-        perms = sorted({str(p) for p in (permissions or [])})
+        perms = sorted(expand_permissions(str(p) for p in (permissions or [])))
         unknown = [p for p in perms if p not in ALL_ACTIONS]
         if unknown:
             raise RoleError(f"未知权限: {'、'.join(unknown[:5])}")
