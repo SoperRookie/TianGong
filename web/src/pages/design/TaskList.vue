@@ -1,5 +1,5 @@
 <script setup>
-/* 设计任务列表（5.4 / 5.14–5.17 / 5.19）：需求名作主标题，状态分段 + 工作台跳转筛选，新建 / 人工用例集 / 批量删除 / 取消 / 重试 / 恢复 / 改所属项目。 */
+/* 设计任务列表（5.4 / 5.14–5.17 / 5.19）：需求名作主标题，状态分段 + 工作台跳转筛选，新建 / 人工用例集 / 导入用例 / 批量删除 / 取消 / 重试 / 恢复 / 改所属项目。 */
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, seg } from '@/api/client'
@@ -13,6 +13,7 @@ import { TASK_STATUSES } from '@/utils/status'
 import { PageHeading, TgPanel, TgTable, TgBadge, TgSeg, TgDialog, TgDropdown, TgField, TgPager, TgStat, TgIcon } from '@/components/ui'
 import TaskNewDialog from './components/TaskNewDialog.vue'
 import TaskManualDialog from './components/TaskManualDialog.vue'
+import WbImportDialog from './components/WbImportDialog.vue'
 import { taskTitle, progressText, resumeLabel, retryToast, moduleCounts, moduleMatch } from './components/taskUtils'
 
 const route = useRoute(), router = useRouter(), scope = useScopeStore(), auth = useAuthStore(), ui = useUiStore(), badge = useBadgeStore()
@@ -22,7 +23,7 @@ const creator = ref(route.query.created_by || '')
 const kw = ref(route.query.kw || '')
 const page = ref(+route.query.page || 1), size = ref(20)
 const selected = ref(new Set())
-const openNew = ref(false), openManual = ref(false)
+const openNew = ref(false), openManual = ref(false), openImport = ref(false)
 const projDlg = ref({ open: false, task: null, project: '', busy: false })
 const canDelete = computed(() => auth.has('data.delete'))
 
@@ -194,6 +195,7 @@ async function saveProject() {
 }
 function onCreated(r) { afterWrite(); router.push({ name: 'design-detail', params: { id: r.task_id } }) }
 function onManualCreated(r) { afterWrite(); ui.toast('已创建人工用例集，可在用例审核页新增或导入用例'); router.push({ name: 'cases', params: { tid: r.task_id } }) }
+function onImported(r) { afterWrite(); ui.toast(`已导入 ${r.imported} 条到「${r.title}」` + (r.skipped ? `，跳过 ${r.skipped} 行` : ''), r.skipped ? 'warn' : 'ok'); router.push({ name: 'cases', params: { tid: r.task_id } }) }
 function rowMenu(t) {
   const items = []
   if (t.deleted_at) return [{ label: '恢复任务', action: () => restore(t) }]
@@ -226,6 +228,7 @@ const pendingText = t => {
     <template #actions>
       <button type="button" class="btn" @click="reload()"><TgIcon name="refresh" :size="14" /> 刷新</button>
       <button v-if="!scope.project || auth.can(scope.project, 'case.edit')" type="button" class="btn" @click="openManual = true">＋ 人工用例集</button>
+      <button v-if="!scope.project || auth.can(scope.project, 'case.edit')" type="button" class="btn" @click="openImport = true">导入用例</button>
       <button v-if="!scope.project || auth.can(scope.project, 'point.ai')" type="button" class="btn primary" @click="openNew = true">＋ 新建任务</button>
     </template>
   </PageHeading>
@@ -300,6 +303,7 @@ const pendingText = t => {
 
   <TaskNewDialog v-model="openNew" @created="onCreated" />
   <TaskManualDialog v-model="openManual" @created="onManualCreated" />
+  <WbImportDialog v-model="openImport" @imported="onImported" />
   <TgDialog v-model="projDlg.open" title="归属项目" ok="保存" :busy="projDlg.busy" :ok-disabled="!projDlg.project" @ok="saveProject">
     <TgField label="项目" required><select v-model="projDlg.project" class="select"><option v-for="p in scope.projects.filter(p => p.status !== 'archived')" :key="p.project" :value="p.project">{{ p.project }}</option></select></TgField>
     <div class="tiny muted">把无项目的历史任务挂到项目，并自动建需求实体、改挂迁移计划（PUT /tasks/{id}/project）；已归属的任务不允许改挂。</div>

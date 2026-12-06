@@ -193,3 +193,153 @@ async def test_用例中心筛选_执行状态_创建人_关键词覆盖步骤(c
     # 创建人
     assert (await client.get("/api/v1/cases", params={"project": "P", "created_by": "anonymous"})).json()["total"] == 3
     assert (await client.get("/api/v1/cases", params={"project": "P", "created_by": "nobody"})).json()["total"] == 0
+
+
+async def test_直接导入到项目_不用先建任务(client):
+    """历史用例迁移：禅道导出的 CSV 直接导入项目，确认时自动新建用例集；失败不留空用例集。"""
+    await client.post("/api/v1/projects", json={"name": "P"})
+    before = len((await client.get("/api/v1/tasks", params={"project": "P"})).json()["tasks"])
+    csv = (
+        '"用例编号","所属产品","所属模块","相关需求","用例标题","前置条件","步骤","预期","关键词","优先级","用例类型","适用阶段","用例状态"\n'
+        '"1","商城(#1)","/登录/密码登录(#3)","","正确密码登录","已注册账号","1. 输入账号密码\n2. 点击登录","1. 输入框显示内容\n2. 跳转首页","登录","1","功能测试","功能测试阶段","正常"\n'
+        '"2","商城(#1)","/登录(#2)","","错误密码登录","","1. 输入错误密码并登录","1. 提示密码错误","","3","功能测试","功能测试阶段","正常"\n'
+        '"3","商城(#1)","/登录(#2)","","缺步骤的用例","","","","","2","功能测试","功能测试阶段","正常"\n'
+    ).encode("utf-8-sig")
+    resp = await client.post("/api/v1/projects/P/cases/import/preview", files={"files": ("禅道用例.csv", csv, "text/csv")})
+    assert resp.status_code == 200, resp.text
+    pv = resp.json()
+    assert pv["total"] == 3 and pv["errors"] == 1
+    first = pv["rows"][0]["case"]
+    assert first["title"] == "正确密码登录" and first["priority"] == "P0" and first["precondition"] == "已注册账号"
+    assert first["module"] == "登录/密码登录" and pv["rows"][1]["case"]["module"] == "登录"
+    assert [s["action"] for s in first["steps"]] == ["输入账号密码", "点击登录"] and first["steps"][1]["expected"] == "跳转首页"
+    assert pv["rows"][1]["case"]["priority"] == "P2"
+    # 有错误行未勾选只导有效行：拒绝，且不留下空用例集
+    resp = await client.post("/api/v1/projects/P/cases/import/confirm", json={"token": pv["token"]})
+    assert resp.status_code == 400
+    assert len((await client.get("/api/v1/tasks", params={"project": "P"})).json()["tasks"]) == before
+    # 预览不能拿到别的项目去确认
+    await client.post("/api/v1/projects", json={"name": "Q"})
+    assert (await client.post("/api/v1/projects/Q/cases/import/confirm", json={"token": pv["token"], "only_valid": True})).status_code == 404
+    resp = await client.post("/api/v1/projects/P/cases/import/confirm", json={"token": pv["token"], "only_valid": True, "title": "禅道历史用例"})
+    assert resp.status_code == 200, resp.text
+    r = resp.json()
+    assert r["imported"] == 2 and r["skipped"] == 1 and r["title"] == "禅道历史用例"
+    task = (await client.get(f"/api/v1/tasks/{r['task_id']}")).json()
+    assert task["context"]["project"] == "P" and len(task["result"]["cases"]) == 2
+    assert all(c["source"] == "import" and task["case_reviews"][c["uid"]]["status"] == "draft" for c in task["result"]["cases"])
+    # 令牌一次性；不存在的项目 404
+    assert (await client.post("/api/v1/projects/P/cases/import/confirm", json={"token": pv["token"], "only_valid": True})).status_code == 404
+    assert (await client.post("/api/v1/projects/不存在/cases/import/preview", files={"files": ("a.csv", csv, "text/csv")})).status_code == 404
+
+
+async def test_导入识别模块并确认归属(client):
+    """预览按项目模块树识别归属并给出建议；确认时按提交的归属改写模块，目标不在模块树里则拒绝。"""
+    await client.post("/api/v1/projects", json={"name": "P"})
+    user = (await client.post("/api/v1/projects/P/modules", json={"name": "用户中心"})).json()
+    login = (await client.post("/api/v1/projects/P/modules", json={"name": "登录", "parent_id": user["module_id"]})).json()
+    await client.post("/api/v1/projects/P/modules", json={"name": "密码登录", "parent_id": login["module_id"]})
+    await client.post("/api/v1/projects/P/modules", json={"name": "订单管理"})
+    csv = (
+        '"所属模块","用例标题","步骤","预期","优先级"\n'
+        '"/登录/密码登录(#3)","正确密码登录","1. 登录","1. 成功","1"\n'
+        '"/登录(#2)","登录页展示","1. 打开","1. 展示","2"\n'
+        '"/登录/扫码登录(#9)","扫码登录","1. 扫码","1. 成功","2"\n'
+        '"/订单(#5)","下单","1. 下单","1. 成功","2"\n'
+        '"/报表(#7)","导出报表","1. 导出","1. 成功","3"\n'
+        '"","订单管理列表分页","1. 翻页","1. 成功","3"\n'
+        '"","没头绪的用例","1. 操作","1. 成功","3"\n'
+    ).encode("utf-8-sig")
+    resp = await client.post("/api/v1/projects/P/cases/import/preview", files={"files": ("禅道.csv", csv, "text/csv")})
+    assert resp.status_code == 200, resp.text
+    pv = resp.json()
+    assert pv["project_modules"] == ["用户中心", "用户中心/登录", "用户中心/登录/密码登录", "订单管理"]
+    g = {x["key"]: x for x in pv["module_groups"]}
+    assert (g["登录/密码登录"]["suggested"], g["登录/密码登录"]["match"]) == ("用户中心/登录/密码登录", "exact")
+    assert (g["登录"]["suggested"], g["登录"]["match"]) == ("用户中心/登录", "exact")
+    assert (g["登录/扫码登录"]["suggested"], g["登录/扫码登录"]["match"]) == ("用户中心/登录", "parent")
+    assert (g["订单"]["suggested"], g["订单"]["match"]) == ("订单管理", "fuzzy")
+    assert (g["报表"]["suggested"], g["报表"]["match"]) == ("", "none")
+    assert (g["::订单管理"]["suggested"], g["::订单管理"]["match"]) == ("订单管理", "title")
+    assert g["::"]["match"] == "none" and g["::"]["count"] == 1
+    # 归属目标必须是模块树里现有的模块；被拒绝时不留空用例集
+    bad = await client.post("/api/v1/projects/P/cases/import/confirm", json={"token": pv["token"], "module_map": {"报表": "不存在的模块"}})
+    assert bad.status_code == 400 and "不在项目模块树里" in bad.json()["detail"]
+    assert (await client.get("/api/v1/tasks", params={"project": "P"})).json()["tasks"] == []
+    # 人工确认：采纳建议，扫码登录不归上级而保留原名，报表改归订单管理
+    mm = {k: x["suggested"] for k, x in g.items()}
+    mm["登录/扫码登录"] = ""
+    mm["报表"] = "订单管理"
+    resp = await client.post("/api/v1/projects/P/cases/import/confirm", json={"token": pv["token"], "module_map": mm})
+    assert resp.status_code == 200, resp.text
+    task = (await client.get(f"/api/v1/tasks/{resp.json()['task_id']}")).json()
+    mods = {c["title"]: c["module"] for c in task["result"]["cases"]}
+    assert mods == {"正确密码登录": "用户中心/登录/密码登录", "登录页展示": "用户中心/登录", "扫码登录": "登录/扫码登录",
+                    "下单": "订单管理", "导出报表": "订单管理", "订单管理列表分页": "订单管理", "没头绪的用例": "未分组"}
+
+
+async def test_未识别的模块建进模块树(client):
+    """一键建模块：按文件里的路径逐级补建、已有层级复用，用例归到建出来的模块；被拒绝时什么都不建。"""
+    await client.post("/api/v1/projects", json={"name": "P"})
+    await client.post("/api/v1/projects/P/modules", json={"name": "登录"})
+    csv = (
+        '"所属模块","用例标题","步骤","预期","优先级"\n'
+        '"/登录/扫码登录(#9)","扫码登录","1. 扫码","1. 成功","2"\n'
+        '"/报表/日报(#7)","导出日报","1. 导出","1. 成功","3"\n'
+        '"/报表/月报(#8)","导出月报","1. 导出","1. 成功","3"\n'
+        '"/一/二/三/四/五/六(#6)","层级太深","1. 操作","1. 成功","3"\n'
+        '"","没写模块","1. 操作","1. 成功","3"\n'
+    ).encode("utf-8-sig")
+
+    async def preview():
+        r = await client.post("/api/v1/projects/P/cases/import/preview", files={"files": ("禅道.csv", csv, "text/csv")})
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    async def paths():
+        out = []
+        def walk(nodes):
+            for n in nodes:
+                out.append(n["path"]); walk(n["children"])
+        walk((await client.get("/api/v1/projects/P/modules")).json()["tree"])
+        return sorted(out)
+
+    pv = await preview()
+    assert pv["can_create_modules"] is True
+    # 超过层级上限、没写模块的不能建：拒绝且模块树与任务都不变
+    for keys in (["报表/日报", "一/二/三/四/五/六"], ["报表/日报", "::"]):
+        r = await client.post("/api/v1/projects/P/cases/import/confirm", json={"token": pv["token"], "create_modules": keys})
+        assert r.status_code == 400, r.text
+    assert await paths() == ["登录"]
+    assert (await client.get("/api/v1/tasks", params={"project": "P"})).json()["tasks"] == []
+    r = await client.post("/api/v1/projects/P/cases/import/confirm", json={
+        "token": pv["token"], "module_map": {"登录/扫码登录": "登录"}, "create_modules": ["登录/扫码登录", "报表/日报", "报表/月报"]})
+    assert r.status_code == 200, r.text
+    assert r.json()["modules_created"] == 4  # 扫码登录、报表、日报、月报；「登录」「报表」复用
+    assert await paths() == ["报表", "报表/日报", "报表/月报", "登录", "登录/扫码登录"]
+    task = (await client.get(f"/api/v1/tasks/{r.json()['task_id']}")).json()
+    mods = {c["title"]: c["module"] for c in task["result"]["cases"]}
+    assert mods["扫码登录"] == "登录/扫码登录" and mods["导出日报"] == "报表/日报" and mods["导出月报"] == "报表/月报"
+    assert mods["层级太深"] == "一/二/三/四/五/六" and mods["没写模块"] == "未分组"
+
+
+async def test_新建模块路径可人工改(client):
+    """禅道模块名本身带 / 时导出分不清层级：新建路径可改，按改后的路径建；没写模块的组也能指定路径新建。"""
+    await client.post("/api/v1/projects", json={"name": "P"})
+    csv = (
+        '"所属模块","用例标题","步骤","预期","优先级"\n'
+        '"/游戏/百家乐/经典/极速百家乐(#1332)","切桌后玩法保持","1. 切桌","1. 玩法不变","2"\n'
+        '"","没写模块","1. 操作","1. 成功","3"\n'
+    ).encode("utf-8-sig")
+    pv = (await client.post("/api/v1/projects/P/cases/import/preview", files={"files": ("禅道.csv", csv, "text/csv")})).json()
+    key = "游戏/百家乐/经典/极速百家乐"
+    bad = await client.post("/api/v1/projects/P/cases/import/confirm", json={"token": pv["token"], "create_paths": {key: " / / "}})
+    assert bad.status_code == 400
+    assert (await client.get("/api/v1/projects/P/modules")).json()["tree"] == []
+    r = await client.post("/api/v1/projects/P/cases/import/confirm", json={
+        "token": pv["token"], "create_paths": {key: "游戏 / 百家乐/经典极速百家乐", "::": "游戏/其他"}})
+    assert r.status_code == 200, r.text
+    assert r.json()["modules_created"] == 4  # 游戏、百家乐、经典极速百家乐、其他
+    task = (await client.get(f"/api/v1/tasks/{r.json()['task_id']}")).json()
+    mods = {c["title"]: c["module"] for c in task["result"]["cases"]}
+    assert mods == {"切桌后玩法保持": "游戏/百家乐/经典极速百家乐", "没写模块": "游戏/其他"}

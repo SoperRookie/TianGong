@@ -128,6 +128,8 @@ _RULES: list[tuple[str, re.Pattern, str, str]] = [(m, re.compile(p), k, a) for m
     ("POST", r"^/api/v1/tasks/(?P<target>[^/]+)/cases/[^/]+/copy$", "case", "复制用例"),
     ("POST", r"^/api/v1/tasks/(?P<target>[^/]+)/cases/import/preview$", "case", "导入预览"),
     ("POST", r"^/api/v1/tasks/(?P<target>[^/]+)/cases/import/confirm$", "case", "确认导入用例"),
+    ("POST", r"^/api/v1/projects/(?P<target>[^/]+)/cases/import/preview$", "case", "导入预览（项目）"),
+    ("POST", r"^/api/v1/projects/(?P<target>[^/]+)/cases/import/confirm$", "case", "导入用例到新用例集"),
     ("POST", r"^/api/v1/tasks/(?P<target>[^/]+)/cases/batch$", "case", "批量维护用例"),
     ("POST", r"^/api/v1/tasks/(?P<target>[^/]+)/confirm$", "point", "确认测试点并生成"),
     ("POST", r"^/api/v1/tasks/(?P<target>[^/]+)/revise$", "ai", "对话修订"),
