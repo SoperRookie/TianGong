@@ -393,9 +393,9 @@ async def test_项目开放模式_所有人可见可建可改_删除仅管理员
         vid = (await client.post("/api/v1/projects/u1建的/versions", headers=u1, json={"name": "V1"})).json()["version_id"]
         assert (await client.delete(f"/api/v1/projects/u1建的/versions/{vid}", headers=u2)).status_code == 403
         assert (await client.delete(f"/api/v1/projects/u1建的/versions/{vid}", headers=admin)).status_code == 200
-        # 删除项目仍仅系统管理员
-        assert (await client.delete("/api/v1/projects/u1建的", headers=u1)).status_code == 403
-        assert (await client.delete("/api/v1/projects/u1建的", headers=admin)).status_code == 200
+        # 删除项目：有产品线维护权限的自带新建 / 删除项目（2026-12-06）；项目内数据的删除仍要单独勾（上面几条 403）
+        assert (await client.delete("/api/v1/projects/u1建的", headers=u1)).status_code == 200
+        assert (await client.delete("/api/v1/projects/u1建的", headers=admin)).status_code == 404
     finally:
         settings.open_projects = False
 
@@ -465,6 +465,20 @@ async def test_按产品线模式_成员只见所属产品线项目_角色折算
         assert (await client.delete(f"/api/v1/plans/{pid}", headers=hdr["lm"])).status_code == 403
         assert (await client.delete(f"/api/v1/plans/{pid}", headers=hdr["la"])).status_code == 403
         assert (await client.delete(f"/api/v1/plans/{pid}", headers=admin)).status_code == 200
+        # 删除项目：有产品线维护权限的自带，但只能删自己产品线里的；别的产品线、没有该权限的成员都不行
+        me = (await client.get("/api/v1/auth/me", headers=hdr["la"])).json()
+        assert "project.create" in me["permissions"] and "project.delete" in me["permissions"] and "data.delete" not in me["permissions"]
+        assert (await client.get("/api/v1/projects/老虎机/contents", headers=hdr["la"])).status_code == 403
+        assert (await client.delete("/api/v1/projects/老虎机", headers=hdr["la"])).status_code == 403
+        assert (await client.delete("/api/v1/projects/麻将", headers=hdr["lm"])).status_code == 403
+        assert (await client.get("/api/v1/projects/麻将/contents", headers=hdr["la"])).json()["empty"] is True
+        assert (await client.delete("/api/v1/projects/麻将", headers=hdr["la"])).status_code == 200
+        assert await visible(hdr["la"]) == ["斗地主"]
+        # 自定义角色勾了「产品线维护」保存时自动带上新建 / 删除项目，角色页标出来源
+        r = await client.post("/api/v1/roles", headers=admin, json={"name": "线负责人", "level": "line", "permissions": ["project.view", "line.manage"]})
+        assert r.status_code == 200 and {"project.create", "project.delete"} <= set(r.json()["permissions"])
+        items = {i["key"]: i for g in (await client.get("/api/v1/roles", headers=admin)).json()["groups"] for i in g["items"]}
+        assert items["project.delete"]["implied_by"] == "line.manage" and items["data.delete"]["implied_by"] is None
         # 移除成员后不可见
         assert (await client.delete("/api/v1/business-lines/棋牌/members/lm", headers=hdr["la"])).status_code == 200
         assert (await client.delete("/api/v1/business-lines/棋牌/members/lm", headers=hdr["la"])).status_code == 400

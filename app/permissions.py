@@ -67,7 +67,7 @@ PERMISSION_GROUPS: list[dict] = [
         ("project.members", "管理项目成员"), ("project.delete", "删除项目（连同内容）"),
         ("version.view", "查看版本与模块"), ("version.manage", "维护版本与模块")]},
     {"key": "line", "label": "产品线", "items": [
-        ("line.manage", "新建 / 编辑产品线、管理产品线成员"), ("line.delete", "删除产品线")]},
+        ("line.manage", "新建 / 编辑产品线、管理产品线成员（自带新建 / 删除线内项目）"), ("line.delete", "删除产品线")]},
     {"key": "requirement", "label": "需求", "items": [
         ("requirement.view", "查看需求"), ("requirement.edit", "新增 / 编辑 / 上传 / 审核整理稿"),
         ("requirement.ai", "AI 提取与分析")]},
@@ -105,6 +105,21 @@ _LINE_ACTIONS = {"line.manage", "project.create", "project.delete"}
 _PROJECT_ACTIONS = {"project.edit", "project.members", "data.delete"}
 
 
+# 自带权限：勾了左边的就自动拥有右边的（2026-12-06：能维护产品线的人可以在线内新建 / 删除项目）。
+# 自带的权限与来源同层，不会越级；范围仍受可见范围约束（看不到的产品线下的项目建不了也删不了）。
+IMPLIED: dict[str, frozenset[str]] = {"line.manage": frozenset({"project.create", "project.delete"})}
+IMPLIED_BY: dict[str, str] = {b: a for a, bs in IMPLIED.items() for b in bs}
+
+
+def expand_permissions(perms) -> frozenset[str]:
+    """补上自带的权限。"""
+    out = set(perms)
+    for src, extra in IMPLIED.items():
+        if src in out:
+            out |= extra
+    return frozenset(out)
+
+
 def action_level(action: str) -> str:
     """权限所在的层：勾选它至少需要的角色级别。"""
     if action in _LINE_ACTIONS:
@@ -132,8 +147,8 @@ PRESET_ROLES: list[dict] = [
     {"key": ADMIN_ROLE, "name": "系统管理员", "level": "platform", "description": "拥有全部权限，不可修改",
      "permissions": sorted(ALL_ACTIONS)},
     {"key": "line_admin", "name": "产品线管理员", "level": "line",
-     "description": "维护产品线与成员、在产品线下建项目，线内项目的全部业务功能",
-     "permissions": sorted(_NORMAL | {"line.manage", "project.create", "project.edit", "project.members"})},
+     "description": "维护产品线与成员、在产品线下新建 / 删除项目，线内项目的全部业务功能",
+     "permissions": sorted(_NORMAL | {"line.manage", "project.create", "project.delete", "project.edit", "project.members"})},
     {"key": "project_admin", "name": "项目管理员", "level": "project", "description": "项目编辑与成员管理，项目内全部业务功能",
      "permissions": sorted(_NORMAL | {"project.edit", "project.members"})},
     {"key": DEFAULT_ROLE, "name": "普通成员", "level": "normal", "description": "可见项目内的全部业务功能，不含项目管理与删除",

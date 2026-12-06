@@ -1084,6 +1084,106 @@ async def run_point_fix(
     return {"proposals": proposals, "model_name": result.model_name}
 
 
+def _chat_points_view(modules: list[dict]) -> list[dict]:
+    """对话用的测试点视图：比 _points_view 多一个「已通过锁定」标记，让模型知道哪些不能动。"""
+    return [
+        {"module": e.get("module", ""),
+         "points": [
+             {"tp_id": p.get("tp_id", ""), "point": p.get("point", ""), "dimension": p.get("dimension", ""),
+              **({"状态": "已通过锁定"} if p.get("locked") or p.get("status") == "approved" else {})}
+             for p in e.get("points", [])]}
+        for e in modules
+    ]
+
+
+def _chat_history_text(history: list[dict], limit: int = 8) -> str:
+    """最近几轮对话的文字稿：助手一侧附上当时提案的处理结果，模型才知道哪些已经改了。"""
+    labels = {"applied": "已应用", "rejected": "已忽略", "stale": "已失效", "pending": "待确认"}
+    lines = []
+    for m in history[-limit:]:
+        if m.get("role") == "user":
+            lines.append(f"用户：{m.get('text', '')}")
+            continue
+        ops = "；".join(f"{o['op']} {o.get('tp_id') or o.get('module', '')}（{labels.get(o.get('status'), '待确认')}）"
+                       for o in m.get("ops") or [])
+        lines.append(f"助手：{m.get('text', '')}" + (f"\n  提案：{ops}" if ops else ""))
+    return "\n".join(lines)
+
+
+def build_chat_ops(modules: list[dict], data: dict) -> tuple[list[dict], list[str]]:
+    """模型输出 → 对话提案（不改动 modules）。返回（提案, 被丢弃的说明）：
+    编号不存在、已通过锁定、内容为空或没变化、新增点与已有点高度相似的都丢弃并说明原因。"""
+    from app.tasks.points import _has_similar_point, point_ref
+
+    ops: list[dict] = []
+    dropped: list[str] = []
+    touched: set[str] = set()
+    for raw in data.get("operations") or []:
+        if not isinstance(raw, dict):
+            continue
+        kind = str(raw.get("op", "")).strip().lower()
+        reason = str(raw.get("reason") or "").strip()
+        entry: dict = {"op_id": f"O{len(ops) + 1}", "op": kind, "reason": reason, "status": "pending"}
+        if kind in ("modify", "delete"):
+            tp_id = str(raw.get("tp_id", "")).strip()
+            found = find_point(modules, tp_id)
+            if found is None:
+                dropped.append(f"{tp_id or '（无编号）'} 不存在")
+                continue
+            module_entry, point = found
+            if point.get("locked") or point.get("status") == "approved":
+                dropped.append(f"{tp_id} 已通过锁定，需先解锁才能改")
+                continue
+            if tp_id in touched:  # 同一条只留第一个操作，避免先改后删这类自相矛盾
+                continue
+            entry.update(tp_id=tp_id, module=module_entry.get("module", ""), before=point.get("point", ""),
+                         base_version=int(point.get("version", 1)))
+            if kind == "modify":
+                text = str(raw.get("point", "")).strip()
+                if not text or text == point.get("point", ""):
+                    continue
+                entry["after"] = text
+                if str(raw.get("dimension") or "").strip():
+                    entry["dimension"] = str(raw["dimension"]).strip()
+            touched.add(tp_id)
+        elif kind == "add":
+            text = str(raw.get("point", "")).strip()
+            if not text:
+                continue
+            if _has_similar_point(modules, text) or any(o["op"] == "add" and o["after"] == text for o in ops):
+                dropped.append(f"新增「{text[:20]}…」与已有测试点高度相似")
+                continue
+            ref = point_ref(raw)
+            entry.update(module=str(raw.get("module", "")).strip() or "未分组", after=text,
+                         dimension=str(raw.get("dimension") or "").strip(), ref=ref,
+                         **({"basis": reason} if reason and not ref else {}))
+        else:
+            continue
+        ops.append(entry)
+    return ops, dropped
+
+
+async def run_point_chat(llm: LLMClient, requirement: str, modules: list[dict], history: list[dict],
+                         message: str, focus_ids: list[str], model: str | None) -> dict:
+    """测试点对话：按用户一句话要求产出回复与修改 / 新增 / 删除提案（不直接应用，人确认后才落地）。"""
+    parts = [
+        f"需求内容：\n{wrap_data('需求原文', requirement)}",
+        f"当前测试点：\n{wrap_data('测试点', _dump(_chat_points_view(modules)))}",
+    ]
+    if history:
+        parts.append(f"此前的对话：\n{wrap_data('对话记录', _chat_history_text(history))}")
+    if focus_ids:
+        parts.append(f"用户勾选的测试点编号：{'、'.join(focus_ids)}")
+    parts.append(f"用户这一句话：\n{wrap_data('用户要求', message)}")
+    data, result = await _chat_json(
+        llm,
+        [{"role": "system", "content": prompt_text("point_chat")}, {"role": "user", "content": "\n\n".join(parts)}],
+        model,
+    )
+    ops, dropped = build_chat_ops(modules, data)
+    return {"reply": str(data.get("reply") or "").strip(), "ops": ops, "dropped": dropped, "model_name": result.model_name}
+
+
 def build_point_proposals(modules: list[dict], data: dict, allowed: set[str]) -> list[dict]:
     """AI 输出 → 修改提案列表（越权项在此过滤；不改动 modules）。"""
     proposals: list[dict] = []

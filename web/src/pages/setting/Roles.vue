@@ -35,9 +35,13 @@ const dirty = computed(() => {
   const a = [...draft.perms].sort().join(','), b = [...cur.value.permissions].sort().join(',')
   return a !== b || draft.level !== cur.value.level
 })
-function toggle(it) { if (!editable.value || !allowed(it)) return; draft.perms.has(it.key) ? draft.perms.delete(it.key) : draft.perms.add(it.key); draft.perms = new Set(draft.perms) }
+// 自带权限：勾了来源（如「产品线维护」）就自动拥有，不能单独取消
+const implied = it => !!it.implied_by && draft.perms.has(it.implied_by)
+const allItems = computed(() => (data.value?.groups || []).flatMap(g => g.items))
+function sync() { for (const it of allItems.value) if (implied(it)) draft.perms.add(it.key); draft.perms = new Set(draft.perms) }
+function toggle(it) { if (!editable.value || !allowed(it) || implied(it)) return; draft.perms.has(it.key) ? draft.perms.delete(it.key) : draft.perms.add(it.key); sync() }
 function groupState(g) { const ok = g.items.filter(allowed); const n = ok.filter(i => draft.perms.has(i.key)).length; return { n, total: ok.length, all: ok.length > 0 && n === ok.length } }
-function toggleGroup(g) { if (!editable.value) return; const st = groupState(g); g.items.filter(allowed).forEach(i => st.all ? draft.perms.delete(i.key) : draft.perms.add(i.key)); draft.perms = new Set(draft.perms) }
+function toggleGroup(g) { if (!editable.value) return; const st = groupState(g); g.items.filter(allowed).forEach(i => st.all ? draft.perms.delete(i.key) : draft.perms.add(i.key)); sync() }
 function setLevel(l) {
   if (!editable.value) return
   draft.level = l
@@ -114,9 +118,9 @@ async function remove(r) {
               <b>{{ g.label }}</b><span class="tiny muted">{{ groupState(g).n }} / {{ g.items.length }}</span>
             </label>
             <div class="perm-items">
-              <label v-for="it in g.items" :key="it.key" class="perm" :class="{ off: !allowed(it) }" :title="allowed(it) ? it.key : `需要${LEVELS[it.level]}及以上的角色才能勾选`">
-                <input type="checkbox" :checked="draft.perms.has(it.key)" :disabled="!editable || !allowed(it)" @change="toggle(it)" />
-                <span>{{ it.label }}</span><span v-if="it.level !== 'normal'" class="lv" :class="it.level">{{ LEVELS[it.level] }}</span>
+              <label v-for="it in g.items" :key="it.key" class="perm" :class="{ off: !allowed(it) }" :title="implied(it) ? '勾了「产品线维护」就自带这一项，不能单独取消' : allowed(it) ? it.key : `需要${LEVELS[it.level]}及以上的角色才能勾选`">
+                <input type="checkbox" :checked="draft.perms.has(it.key)" :disabled="!editable || !allowed(it) || implied(it)" @change="toggle(it)" />
+                <span>{{ it.label }}</span><span v-if="it.level !== 'normal'" class="lv" :class="it.level">{{ LEVELS[it.level] }}</span><span v-if="implied(it)" class="tiny muted">自带</span>
               </label>
             </div>
           </div>

@@ -19,6 +19,8 @@ import WbRejectForm from './components/WbRejectForm.vue'
 import WbFixProposals from './components/WbFixProposals.vue'
 import WbDupPairs from './components/WbDupPairs.vue'
 import PointDetail from './components/PointDetail.vue'
+import PointChat from './components/PointChat.vue'
+import WbMinder from './components/WbMinder.vue'
 import PointBlindSpots from './components/PointBlindSpots.vue'
 import PointCompare from './components/PointCompare.vue'
 import PointConfirmDialog from './components/PointConfirmDialog.vue'
@@ -71,6 +73,20 @@ const shown = computed(() => {
 const { size: pageSize, total: pageTotal, cur: curPage, rows: pagePoints, pageOf } = usePager(shown, { page })
 watch([q, dim, () => scope.module], () => { if (page.value !== 1) page.value = 1 })
 const groups = computed(() => groupRows(pagePoints.value, p => p.module))
+/* 脑图视图：需求 → 模块 → 测试点（编号 / 维度 / 状态）→ 需求来源；画的是当前筛选的全部（不分页），点节点在右侧审核 */
+const view = computed({ get: () => (route.query.view === 'mind' ? 'mind' : 'list'), set: v => setQ({ view: v === 'mind' ? 'mind' : '' }) })
+const ST_TEXT = { pending: '待审核', approved: '已通过', rejected: '已驳回' }
+const mindRoot = computed(() => {
+  if (view.value !== 'mind' || !shown.value.length) return null
+  const light = shown.value.length > 300   // 节点太多时不带来源子节点，布局才不会卡
+  return { data: { text: `${taskTitle.value}（${shown.value.length} 条）` }, children: groupRows(shown.value, p => p.module).map(([m, list]) => ({
+    data: { text: `${m}（${list.length}）` },
+    children: list.map(p => ({
+      data: { text: p.point, key: p.tp_id, resource: [p.tp_id, ...(p.dimension ? [p.dimension] : []), ...((p.source || 'ai') !== 'ai' ? [sourceText(p.source)] : []), ST_TEXT[p.status] || p.status] },
+      children: !light && p.ref ? [{ data: { text: `来源：${p.ref}` } }] : [],
+    })),
+  })) }
+})
 const cur = computed(() => points.value.find(p => p.tp_id === sel.value) || null)
 let located = false
 watch([pagePoints, loading], () => {
@@ -181,6 +197,11 @@ async function saveEdit(v) {
 }
 function toggleCheck(id = sel.value) { if (!id) return; const s = new Set(checked.value); s.has(id) ? s.delete(id) : s.add(id); checked.value = s }
 function toggleModule(m) { const ids = (groups.value.find(([k]) => k === m) || [, []])[1].map(p => p.tp_id); const s = new Set(checked.value); const all = ids.every(i => s.has(i)); ids.forEach(i => all ? s.delete(i) : s.add(i)); checked.value = s }
+/* 一键全选：勾选当前筛选结果的全部条目（含其他页）；已全选时再点取消。只选本页另给入口。 */
+const allChecked = computed(() => shown.value.length > 0 && shown.value.every(x => checked.value.has(x.tp_id)))
+const someChecked = computed(() => shown.value.some(x => checked.value.has(x.tp_id)))
+function toggleAll() { const s = new Set(checked.value), all = allChecked.value; shown.value.forEach(x => all ? s.delete(x.tp_id) : s.add(x.tp_id)); checked.value = s }
+function checkPage() { const s = new Set(checked.value); pagePoints.value.forEach(x => s.add(x.tp_id)); checked.value = s }
 const checkedList = computed(() => [...checked.value])
 async function batchApprove() {
   const ids = checkedList.value.filter(id => points.value.find(p => p.tp_id === id)?.status !== 'approved'); if (!ids.length) return
@@ -204,6 +225,8 @@ async function batchSetTerminal() {
 async function undo() { const h = await session.undoLast(); if (h?.id) select(h.id) }
 
 /* ---------- 键盘流 ---------- */
+const chatOpen = ref(false)   // AI 对话窗口（浮动，不挡列表）
+async function chatChanged() { await reload(true); badge.refresh?.(true) }
 const dialogOpen = computed(() => confirmOpen.value || aiAddOpen.value || manualOpen.value || !!ui.dialog || ui.search)
 useKeys({
   j: () => move(1), k: () => move(-1),
@@ -288,7 +311,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
   <template v-else>
     <div v-if="error" class="err-box">{{ error.message }}</div>
     <div v-else-if="!task" class="page-loading"><span class="spinner" /> 加载任务…</div>
-    <WbShell v-else title="测试点审核" badge="审核测试点" :back-to="{ name: 'design-detail', params: { id: tid } }" :back-label="taskTitle" :task-status="task.status"
+    <WbShell v-else title="测试点审核" badge="审核测试点" :mind="tab === 'points' && view === 'mind'" :back-to="{ name: 'design-detail', params: { id: tid } }" :back-label="taskTitle" :task-status="task.status"
       :stats="[['测试点', stat.total], ['待审', stat.pending], ['通过', stat.approved], ['驳回', stat.rejected]]"
       :processed="session.processed.value" :elapsed="session.elapsed.value" :msg="session.msg.value" :msg-kind="session.msgKind.value" :keys="KEYS" :can-undo="session.history.value.length > 0"
       :checked="tab === 'points' ? checked.size : 0" @undo="undo" @clear="checked = new Set()">
@@ -298,6 +321,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
         <button v-if="stat.rejected && canAi && !pf && confirmable" type="button" class="btn" :disabled="busy" @click="fixPoints">AI 修改驳回项（{{ stat.rejected }}）</button>
         <button v-if="task.status === 'running' || task.status === 'queued'" type="button" class="btn primary lg" disabled><span class="spinner" /> 生成中…</button>
         <button v-else type="button" class="btn primary lg" :disabled="!okScope || !canReview || busy || task.progress === 'quality_check'" :title="task.progress === 'quality_check' ? '查漏 / 查重仍在后台进行' : !okScope ? '待审清零且有已通过测试点后可用' : ''" @click="confirmOpen = true">{{ task.status === 'completed' ? `为新通过的 ${pendingGen.size} 条生成用例` : '确认生成用例' }}</button>
+        <button v-if="points.length" type="button" class="btn" :class="{ primary: chatOpen }" title="用一句话提要求，AI 给出修改 / 新增 / 删除提案，确认后才生效" @click="chatOpen = !chatOpen">AI 对话</button>
         <TgDropdown label="⋯" :items="moreItems" />
       </template>
       <template #banner>
@@ -316,13 +340,22 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
           <div class="row">
             <TgSeg v-model="filter" :items="[['pending', '待审', stat.pending], ['approved', '通过', stat.approved], ['rejected', '驳回', stat.rejected], ['ai_review', 'AI 意见', stat.ai], ['all', '全部', stat.total]]" />
             <input v-model="q" class="field small pw-search" placeholder="搜索编号 / 描述 / 来源" />
+            <TgSeg v-model="view" :items="[['list', '列表'], ['mind', '脑图']]" />
           </div>
           <div class="row">
             <TgSeg v-model="terminal" :items="terminalTabs" />
             <span v-if="sharedInfo" class="tiny muted" title="PC 与 H5 相同的规则只保留一份，归「PC/H5 通用」；只有某一端才有的在 PC / H5 里，可按端各自审核、生成、导出">PC 与 H5 相同的 {{ sharedInfo.merged }} 条已合并为通用<template v-if="sharedInfo.pc_only || sharedInfo.h5_only">，按文字归到 PC 特有 {{ sharedInfo.pc_only }} 条 / H5 特有 {{ sharedInfo.h5_only }} 条</template></span>
             <select v-model="dim" class="select small"><option value="">全部维度</option><option v-for="d in [...new Set(points.map(p => p.dimension).filter(Boolean))]" :key="d" :value="d">{{ d }}</option></select>
           </div>
+          <div class="row wb-all">
+            <label class="row"><input type="checkbox" :checked="allChecked" :indeterminate.prop="someChecked && !allChecked" :disabled="!shown.length" @change="toggleAll" /> 全选当前筛选的 {{ shown.length }} 条<span v-if="shown.length > pagePoints.length" class="muted">（含其他页）</span></label>
+            <span v-if="shown.length > pagePoints.length" class="link" @click="checkPage">只选本页 {{ pagePoints.length }} 条</span>
+            <span v-if="someChecked" class="link" @click="checked = new Set()">取消勾选</span>
+          </div>
         </div>
+        <WbMinder v-if="view === 'mind' && mindRoot" :root="mindRoot" :sel="sel" @select="select" @open="id => { select(id); startEdit() }" />
+        <TgEmpty v-else-if="view === 'mind'" title="这一类为空" hint="切到「全部」或调整端 / 模块筛选" />
+        <template v-else>
         <div class="list-scroll">
           <template v-for="([m, list]) in groups" :key="m">
             <div class="grp"><span :title="m" class="pw-grp" @click="toggleModule(m)">{{ m }}</span><span>{{ list.length }}</span></div>
@@ -337,6 +370,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
           <TgEmpty v-if="!groups.length" :title="filter === 'pending' ? '待审已清空' : '这一类为空'" hint="切到「全部」或调整端 / 模块筛选" />
         </div>
         <TgPager compact auto :page="curPage" :size="pageSize" :total="pageTotal" @update:page="goPage" @update:size="v => { pageSize = v; goPage(1) }" />
+        </template>
       </template>
       <template v-if="tab === 'points'" #detail>
         <template v-if="cur">
@@ -381,8 +415,12 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
       </div>
     </TgDialog>
   </template>
+  <PointChat v-if="task" v-model="chatOpen" :tid="tid" :checked-ids="checkedList" :can-ai="canAi" :can-apply="canEdit && canReview" :can-delete="canDelete" @changed="chatChanged" @locate="id => { filter = 'all'; tab = 'points'; select(id) }" />
 </template>
 <style scoped>
+.wb-all { gap: 10px; font-size: 12px; }
+.wb-all label { gap: 5px; cursor: pointer; }
+.wb-all .link { cursor: pointer; }
 .pw-search { flex: 1; min-width: 120px; }
 .pw-grp { cursor: pointer; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pw-bt { height: 28px; background: #2f4468; color: #fff; border-color: #3f5884; }
