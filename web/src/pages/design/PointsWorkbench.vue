@@ -203,6 +203,12 @@ const someChecked = computed(() => shown.value.some(x => checked.value.has(x.tp_
 function toggleAll() { const s = new Set(checked.value), all = allChecked.value; shown.value.forEach(x => all ? s.delete(x.tp_id) : s.add(x.tp_id)); checked.value = s }
 function checkPage() { const s = new Set(checked.value); pagePoints.value.forEach(x => s.add(x.tp_id)); checked.value = s }
 const checkedList = computed(() => [...checked.value])
+/* 批量解锁：只动勾选里已通过锁定的，回到待审核；其余状态的不受影响 */
+const checkedLocked = computed(() => checkedList.value.filter(id => points.value.find(p => p.tp_id === id)?.status === 'approved'))
+async function batchUnlock() {
+  const ids = checkedLocked.value; if (!ids.length) { session.note('勾选的测试点里没有已通过的', 'warn'); return }
+  try { await review(ids.map(tp_id => ({ tp_id, action: 'unlock' }))); session.done(`批量解锁 ${ids.length} 条`, async () => { await review(ids.map(tp_id => ({ tp_id, action: 'approve' }))) }); session.note(`已解锁 ${ids.length} 条，回到待审核${ids.length < checkedList.value.length ? `（其余 ${checkedList.value.length - ids.length} 条不是已通过，未动）` : ''}`); checked.value = new Set() } catch (e) { fail(e, '批量解锁') }
+}
 async function batchApprove() {
   const ids = checkedList.value.filter(id => points.value.find(p => p.tp_id === id)?.status !== 'approved'); if (!ids.length) return
   try { await review(ids.map(tp_id => ({ tp_id, action: 'approve' }))); session.done(`批量通过 ${ids.length} 条`, async () => { await review(ids.map(tp_id => ({ tp_id, action: 'unlock' }))) }); session.note(`已通过并锁定 ${ids.length} 条（批量原子）`); checked.value = new Set() } catch (e) { fail(e, '批量通过') }
@@ -395,6 +401,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
 
       <template #batch>
         <button type="button" class="btn" :disabled="busy || !canReview" @click="batchApprove">通过</button>
+        <button v-if="checkedLocked.length" type="button" class="btn" :disabled="busy || !canReview" title="把勾选里已通过的测试点撤回到待审核，可重新审核或让 AI 修改" @click="batchUnlock">解锁 {{ checkedLocked.length }}</button>
         <button type="button" class="btn" :disabled="busy || !canReview" @click="mode = 'batchReject'">驳回</button>
         <select v-model="batchTerminal" class="select small pw-bt"><option v-for="t in taskTerminals(task)" :key="t.key" :value="t.key">{{ t.label }}</option></select>
         <button type="button" class="btn" :disabled="busy || !canEdit" @click="batchSetTerminal">改端</button>

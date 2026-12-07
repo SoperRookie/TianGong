@@ -1763,3 +1763,18 @@ async def test_用例对话_提案确认后才落地(client):
     r = (await client.post(f"/api/v1/tasks/{task_id}/cases/chat/apply", json={"msg_id": msg2["id"], "op_ids": ["O1"]})).json()
     assert r["applied"] == [] and "已通过锁定" in r["skipped"][0]["reason"] and r["message"]["ops"][0]["status"] == "stale"
     assert (await client.request("DELETE", f"/api/v1/tasks/{task_id}/cases/chat")).json()["cleared"] == 4
+
+
+async def test_任务列表带待审数_审核页任务选择用(client):
+    task_id = await _create_completed_task(client, make_case(), make_case(case_id="TC-登录-002", title="验证密码错误提示"))
+    row = next(t for t in (await client.get("/api/v1/tasks")).json()["tasks"] if t["task_id"] == task_id)
+    assert row["case_count"] == 2 and row["case_pending"] == 2 and row["point_pending"] == row["point_count"] - row["point_approved"]
+    await client.post(f"/api/v1/tasks/{task_id}/review", json={"items": [{"case_id": "TC-登录-001", "action": "approve"}]})
+    # 人工新增的用例是草稿，不算待审；提交评审后才算
+    added = (await client.post(f"/api/v1/tasks/{task_id}/cases", json={
+        "module": "登录", "title": "人工补的一条", "priority": "P2", "steps": [{"action": "a", "expected": "b"}]})).json()["case"]
+    row = next(t for t in (await client.get("/api/v1/tasks")).json()["tasks"] if t["task_id"] == task_id)
+    assert row["case_count"] == 3 and row["case_pending"] == 1
+    await client.post(f"/api/v1/tasks/{task_id}/review", json={"items": [{"case_id": added["case_id"], "action": "submit"}]})
+    row = next(t for t in (await client.get("/api/v1/tasks")).json()["tasks"] if t["task_id"] == task_id)
+    assert row["case_pending"] == 2

@@ -9083,6 +9083,11 @@ async def list_tasks(
                 "point_count": sum(len(m.get("points") or []) for m in (r.analysis or {}).get("test_points") or []),
                 "point_approved": sum(1 for m in (r.analysis or {}).get("test_points") or [] for p in m.get("points") or []
                                       if isinstance(p, dict) and p.get("status") == "approved"),
+                # 待审数：审核页的任务选择列表用（没有审核记录的按待审算，草稿不算）
+                "point_pending": sum(1 for m in (r.analysis or {}).get("test_points") or [] for p in m.get("points") or []
+                                     if isinstance(p, dict) and p.get("status", "pending") == "pending"),
+                "case_pending": sum(1 for c in (r.result or {}).get("cases", [])
+                                    if (r.case_reviews.get(str(c.get("uid") or "")) or {}).get("status", "pending") == "pending"),
                 "revision_count": len(r.revisions),
                 "error": r.error,
                 **({"deleted_at": r.deleted_at, "deleted_by": r.deleted_by} if r.deleted_at else {}),

@@ -195,6 +195,16 @@ async function batchReview(action, payload = {}) {
     session.note(`已批量${label} ${list.length} 条（批量原子）`); checked.value = new Set(); mode.value = ''
   } catch (e) { fail(e, '批量') }
 }
+/* 批量解锁：只动勾选里已通过锁定的，回到待评审；其余状态的不受影响 */
+const checkedLocked = computed(() => checkedCases.value.filter(c => c.st === 'approved'))
+async function batchUnlock() {
+  const list = checkedLocked.value, total = checkedCases.value.length; if (!list.length) { session.note('勾选的用例里没有已通过的', 'warn'); return }
+  try {
+    await review(list.map(c => ({ case_id: c.case_id, action: 'unlock' })))
+    session.done(`批量解锁 ${list.length} 条`, async () => { await review(list.map(c => ({ case_id: c.case_id, action: 'approve' }))) })
+    session.note(`已解锁 ${list.length} 条，回到待评审${list.length < total ? `（其余 ${total - list.length} 条不是已通过，未动）` : ''}`); checked.value = new Set(); mode.value = ''
+  } catch (e) { fail(e, '批量解锁') }
+}
 const batchOpen = ref(false), batch = ref({ action: 'set_priority', value: 'P1' })
 async function batchMaintain(action, value = '') {
   const list = checkedCases.value; if (!list.length) return
@@ -376,6 +386,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
 
       <template #batch>
         <button type="button" class="btn" :disabled="busy || !canReview" @click="batchReview('approve')">通过</button>
+        <button v-if="checkedLocked.length" type="button" class="btn" :disabled="busy || !canReview" title="把勾选里已通过的用例撤回到待评审，可重新评审或修改" @click="batchUnlock">解锁 {{ checkedLocked.length }}</button>
         <button type="button" class="btn" :disabled="busy || !canReview" @click="mode = 'batchReject'">驳回</button>
         <button type="button" class="btn" :disabled="busy || !canEdit" @click="batchMaintain('submit')">提交评审</button>
         <button type="button" class="btn" :disabled="busy || !canEdit" @click="batchOpen = true">改优先级 / 模块 / 标签</button>
