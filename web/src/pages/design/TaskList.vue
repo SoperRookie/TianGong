@@ -57,6 +57,11 @@ const caseInfo = computed(() => {
 })
 const wbInfo = computed(() => {
   const m = {}
+  /* 待审数先取任务列表接口自带的（工作台待办只返回最近 8 条，超出的任务以前不显示待审），再用工作台的补驳回 / 提案 */
+  for (const t of tasks.value) {
+    if (t.status === 'awaiting_confirmation' && t.point_pending) (m[t.task_id] || (m[t.task_id] = {})).pointPending = t.point_pending
+    else if (t.status === 'completed' && t.case_pending) (m[t.task_id] || (m[t.task_id] = {})).casePending = t.case_pending
+  }
   const w = badge.wb; if (!w) return m
   for (const it of w.pending_review?.items || []) { const x = m[it.task_id] || (m[it.task_id] = {}); x[it.kind === 'point' ? 'pointPending' : 'casePending'] = it.count }
   for (const it of w.to_fix?.items || []) { const x = m[it.task_id] || (m[it.task_id] = {}); x.fix = (it.points || 0) + (it.cases || 0); x.proposal = it.has_proposal }
