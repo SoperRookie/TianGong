@@ -54,8 +54,9 @@ const primary = computed(() => {
 const formOpen = ref(false)
 async function setStatus(s, label) { try { await api.put(`/api/v1/plans/${id.value}`, { status: s }); ui.toast(`已置为${label}`); reload(true) } catch (e) { ui.error(e) } }
 async function remove() {
-  if (!await ui.confirm('删除计划？', `「${plan.value.name}」将被删除；有执行轮次的计划不可删。`, { ok: '删除', danger: true })) return
-  try { await api.del(`/api/v1/plans/${id.value}`); ui.toast('已删除'); router.replace({ name: 'plans' }) } catch (e) { ui.error(e) }
+  const runs = plan.value.runs.length
+  if (!await ui.confirm('删除计划？', runs ? `「${plan.value.name}」已有 ${runs} 个执行轮次。删除会连同执行结果、附件和测试报告一起删掉，不能恢复。只是不想再用的话，建议改为「已归档」。` : `「${plan.value.name}」将被删除，不能恢复。`, { ok: runs ? '连同执行记录一起删除' : '删除', danger: true })) return
+  try { await api.del(`/api/v1/plans/${id.value}`, undefined, { query: runs ? { force: true } : undefined }); ui.toast('已删除'); router.replace({ name: 'plans' }) } catch (e) { ui.error(e) }
 }
 const menu = computed(() => {
   const items = []
@@ -63,7 +64,7 @@ const menu = computed(() => {
     items.push({ label: '编辑计划', action: () => { formOpen.value = true } }, { divider: true })
     for (const [k, l] of [['not_started', '未开始'], ['in_progress', '进行中'], ['done', '已完成'], ['archived', '已归档']]) items.push({ label: `置为${l}`, disabled: plan.value?.status === k, action: () => setStatus(k, l) })
   }
-  if (auth.has('data.delete')) items.push({ divider: true }, { label: '删除计划', danger: true, disabled: (plan.value?.runs.length || 0) > 0, hint: plan.value?.runs.length ? '有执行轮次' : '', action: remove })
+  items.push({ divider: true }, { label: '删除计划', danger: true, disabled: !auth.has('data.delete'), hint: auth.has('data.delete') ? '' : '角色没有「删除项目内数据」', action: remove })
   return items
 })
 </script>

@@ -34,7 +34,8 @@ watch(title, v => ui.setCrumb(v), { immediate: true })
 
 // 执行中轮询
 let timer = null
-watch(running, v => { clearInterval(timer); timer = null; if (v) timer = setInterval(() => reload(true), 5000) }, { immediate: true })
+const revising = computed(() => { const r = t.value?.revising; return !!r && Date.now() - new Date(r.at).getTime() < 45 * 60 * 1000 })   // 对话修订在后台跑
+watch(() => running.value || revising.value, v => { clearInterval(timer); timer = null; if (v) timer = setInterval(() => reload(true), 5000) }, { immediate: true })
 onBeforeUnmount(() => clearInterval(timer))
 
 const tabs = computed(() => {

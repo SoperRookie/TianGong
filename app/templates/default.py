@@ -38,6 +38,7 @@ class TestCase(BaseModel):
     steps: list[TestStep] = Field(min_length=1, description="步骤与预期结果一一对应")
     keywords: str = Field(default="", description="关键词，逗号/顿号分隔（需求六十输出格式）")
     remark: str = Field(default="", description="备注")
+    hours: float = Field(default=0, ge=0, description="预计执行工时（小时），人工填写；0 = 没填。不参与生成与评审")
     extras: dict[str, str] = Field(default_factory=dict, description="自定义模板扩展字段：列名 -> 值")
     uid: str = Field(default="", description="系统内部稳定标识：审核状态跟随 uid，不受编号重排影响")
     point_ids: list[str] = Field(default_factory=list, description="来源测试点 tp_id（完整需求 8.2 / 21 章追溯）")

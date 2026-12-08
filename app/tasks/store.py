@@ -33,6 +33,8 @@ class TaskRecord(BaseModel):
     context: dict | None = Field(default=None, description="待确认任务的生成上下文（需求文本/模型/模板）")
     knowledge: list[dict] = Field(default_factory=list, description="知识快照（F-7-13）：本次任务注入的知识切片留痕")
     revisions: list[dict] = Field(default_factory=list, description="多轮修订历史（F-3-5）：指令与结果留痕")
+    revising: dict | None = Field(default=None, description="正在后台进行的对话修订：{by, at, instruction}；结束后清空")
+    revise_error: dict | None = Field(default=None, description="最近一次后台修订失败的原因：{error, instruction, by, at}；下一次提交时清空")
     review_log: list[dict] = Field(default_factory=list, description="在线评审留痕（F-6-6）：逐条采纳/修改/删除与反馈")
     offline_review: dict | None = Field(default=None, description="离线评审终稿回传 diff（F-6-8）")
     memories: list[dict] = Field(default_factory=list, description="记忆快照（F-8-6 引用可见）：本次生成注入的记忆")

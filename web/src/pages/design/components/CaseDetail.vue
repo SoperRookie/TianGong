@@ -14,7 +14,14 @@ const props = defineProps({
   mode: { type: String, default: '' },           // '' | 'reject' | 'edit'
   canReview: Boolean, canEdit: Boolean, canDelete: Boolean, canAi: Boolean, busy: Boolean,
 })
-const emit = defineEmits(['approve', 'submit', 'reject', 'edit', 'save', 'cancel', 'delete', 'unlock', 'copy', 'fix'])
+const emit = defineEmits(['approve', 'submit', 'reject', 'edit', 'save', 'cancel', 'delete', 'unlock', 'copy', 'fix', 'hours'])
+/* 预计工时：排期用的附加信息，直接填、失焦即存；不改版本也不影响审核状态，已通过的用例也能填 */
+function onHours(e) {
+  const raw = String(e.target.value).trim(), v = raw === '' ? 0 : Number(raw)
+  if (!Number.isFinite(v) || v < 0 || v > 999) { e.target.value = props.c.hours || ''; return }
+  const h = Math.round(v * 100) / 100
+  if (h !== (props.c.hours || 0)) emit('hours', h)
+}
 const rv = computed(() => props.c.rv || {})
 const st = computed(() => rv.value.status || 'pending')
 const statusText = computed(() => st.value === 'approved' ? `已通过 · ${rv.value.locked ? '已锁定' : '未锁定'}` : st.value === 'rejected' ? '已驳回' : st.value === 'draft' ? '草稿' : '待审核')
@@ -91,6 +98,7 @@ const ACTS = { approve: '通过', reject: '驳回', modify: '修改', delete: '�
     </table>
     <dl class="kv cd-kv">
       <dt>关键词</dt><dd>{{ c.keywords || '—' }}</dd>
+      <dt>预计工时</dt><dd><template v-if="canEdit"><input :key="c.uid + ':' + (c.hours || 0)" class="field cd-hours" type="number" min="0" max="999" step="0.25" :value="c.hours || ''" placeholder="未填" @change="onHours" @keydown.stop /> 小时</template><template v-else>{{ c.hours ? `${c.hours} 小时` : '—' }}</template></dd>
       <dt v-if="c.remark">备注</dt><dd v-if="c.remark">{{ c.remark }}</dd>
       <template v-for="([k, v]) in extrasList" :key="k"><dt>{{ k }}</dt><dd>{{ v }}</dd></template>
       <dt v-if="st === 'rejected'">驳回意见</dt><dd v-if="st === 'rejected'"><span v-for="t in (rv.reject_types || [])" :key="t" class="chip on cd-chip">{{ t }}</span> {{ rv.comment }}<div v-if="rv.fix_request" class="tiny">修改要求：{{ rv.fix_request }}</div><div v-if="rv.fix_note" class="tiny muted">备注：{{ rv.fix_note }}</div><div class="tiny muted">范围：{{ rv.fix_scope || '当前项' }}<template v-if="(rv.fields || []).length"> · 字段：{{ rv.fields.join('、') }}</template><template v-if="(rv.steps || []).length"> · 步骤：{{ rv.steps.join(',') }}</template></div><div v-if="rv.reject_count >= 2" class="attention cd-hint">已连续 {{ rv.reject_count }} 次未通过审核，建议检查需求是否有歧义、是否需要人工直接修改或补充需求信息</div><button v-if="canAi" type="button" class="btn small cd-fix" :disabled="busy" @click="emit('fix')">AI 定点修改驳回用例</button></dd>
@@ -131,4 +139,5 @@ const ACTS = { approve: '通过', reject: '驳回', modify: '修改', delete: '�
 .cd-fix { margin-top: 6px; }
 .cd-log { margin: 0 4px 4px 0; }
 .cd-hl td { background: #fff6e5; }
+.cd-hours { width: 84px; height: 26px; padding: 0 6px; }
 </style>
