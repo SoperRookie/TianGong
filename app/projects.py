@@ -511,7 +511,12 @@ class VersionStore:
 
 
 class ModuleStore:
-    """项目模块树（4.2）：扁平存储（parent_id / order），树形按需组装。"""
+    """项目模块树（4.2）：扁平存储（parent_id / order），树形按需组装。
+
+    端（2026-12-08）：产品线 › 项目 › 端 › 模块。端就是模块树第一层里 kind="terminal" 的节点，模块挂在端下面；
+    terminal_key 是它对应的端 key（内置端如 h5 / game_admin，或文档自有的端——名称即 key），需求提取、测试点、用例按这个 key 归端。
+    第一层里没标成端的节点是「未归端的模块」（老数据或导入时补建的），可以设为端或移到某个端下面。
+    """
 
     def __init__(self):
         from app.db import DocStore
@@ -590,12 +595,75 @@ class ModuleStore:
                     and not m.get("deleted_at") and m["module_id"] != exclude):
                 raise ProjectError(f"同级已存在模块: {name}")
 
+    # ---- 端 ----
+
+    def terminals(self, project: str) -> list[dict]:
+        """项目的端（第一层里标成端的节点），按树里的顺序。"""
+        return [m for m in self.list(project) if not m["parent_id"] and m.get("kind") == "terminal"]
+
+    def _terminal_key(self, project: str, name: str, exclude: str | None = None, key: str | None = None) -> str:
+        """端节点对应的端 key：指定的 key › 名称正好是已知端 › 名称按关键词对上已知端 › 名称本身。同项目内不重复（撞了就用名称）。"""
+        from app.terminals import COMMON, E2E, OTHER, classify_name, resolve_key, terminal_keys
+
+        used = {m.get("terminal_key") for m in self.terminals(project) if m["module_id"] != exclude}
+        exact = resolve_key(name)
+        for cand in (key, exact if exact in terminal_keys() else None, classify_name(name)):
+            if cand and cand not in (COMMON, E2E, OTHER, "pc_h5") and cand not in used:
+                return cand
+        if name in used:
+            raise ProjectError(f"本项目已有同名的端: {name}")
+        return name
+
+    def set_kind(self, module_id: str, terminal: bool, operator: str | None = None) -> dict:
+        """把第一层节点设为端 / 取消（取消后它是普通的第一层模块，子模块不动）。"""
+        item = self._items.get(module_id)
+        if item is None or item.get("deleted_at"):
+            raise ProjectError(f"模块不存在: {module_id}")
+        if item["parent_id"]:
+            raise ProjectError("只有第一层的节点可以设为端")
+        if terminal and item.get("kind") != "terminal":
+            item["terminal_key"] = self._terminal_key(item["project"], item["name"], exclude=module_id)
+            item["kind"] = "terminal"
+        elif not terminal:
+            item.pop("kind", None)
+            item.pop("terminal_key", None)
+        item["updated_at"], item["updated_by"] = _now(), operator
+        self._persist(item)
+        return item
+
+    def ensure_terminals(self, project: str, keys: list[str], created_by: str | None = None, source: str = "extracted") -> list[dict]:
+        """需求里识别到的端并入项目的端清单：项目里还没有这个 key 的就新建一个端节点（已有同名第一层节点则把它设为端）。
+        通用 / 端到端 / 其他与「PC/H5 通用」不是具体的端，不建。返回新建或新设为端的节点。"""
+        from app.terminals import COMMON, E2E, OTHER, label_of
+
+        out: list[dict] = []
+        for key in dict.fromkeys(k for k in keys if k):
+            if key in (COMMON, E2E, OTHER, "pc_h5") or any(t.get("terminal_key") == key for t in self.terminals(project)):
+                continue
+            label = label_of(key)
+            same = next((m for m in self.list(project) if not m["parent_id"] and m["name"] == label), None)
+            try:
+                if same is not None:
+                    same["kind"], same["terminal_key"] = "terminal", self._terminal_key(project, label, exclude=same["module_id"], key=key)
+                    same["updated_at"] = _now()
+                    self._persist(same)
+                    out.append(same)
+                else:
+                    out.append(self.create(project, label, description="", created_by=created_by, kind="terminal",
+                                           terminal_key=key, source=source))
+            except ProjectError:
+                continue   # 名称不合规等：这个端不建，不影响其余
+        return out
+
     def create(self, project: str, name: str, parent_id: str | None = None,
-               description: str = "", created_by: str | None = None) -> dict:
-        name = check_name(name, "模块名称", 60)
+               description: str = "", created_by: str | None = None,
+               kind: str | None = None, terminal_key: str | None = None, source: str | None = None) -> dict:
+        name = check_name(name, "端名称" if kind == "terminal" else "模块名称", 60)
         if "/" in name:
             raise ProjectError("模块名称不能包含 /")
         parent_id = parent_id or None
+        if kind == "terminal" and parent_id:
+            raise ProjectError("端只能建在第一层")
         if parent_id:
             parent = self._items.get(parent_id)
             if parent is None or parent["project"] != project or parent.get("deleted_at"):
@@ -612,6 +680,8 @@ class ModuleStore:
             "created_by": created_by, "created_at": _now(), "updated_at": _now(),
             "deleted_at": None, "deleted_by": None,
         }
+        if kind == "terminal":
+            item.update(kind="terminal", terminal_key=self._terminal_key(project, name, key=terminal_key), source=source or "manual")
         self._items[item["module_id"]] = item
         self._persist(item)
         return item
@@ -626,6 +696,8 @@ class ModuleStore:
             parent_id = parent_id or None
             if parent_id == module_id or parent_id in self.descendants(module_id):
                 raise ProjectError("不能把模块移动到自身或其子模块下")
+            if parent_id and item.get("kind") == "terminal":
+                raise ProjectError("端只能在第一层，不能移到别的节点下面（先取消「端」再移动）")
             if parent_id:
                 parent = self._items.get(parent_id)
                 if parent is None or parent["project"] != item["project"] or parent.get("deleted_at"):

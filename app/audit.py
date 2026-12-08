@@ -78,6 +78,7 @@ _RULES: list[tuple[str, re.Pattern, str, str]] = [(m, re.compile(p), k, a) for m
     ("PUT", r"^/api/v1/projects/(?P<target>[^/]+)/versions/[^/]+$", "project", "修改版本"),
     ("DELETE", r"^/api/v1/projects/(?P<target>[^/]+)/versions/[^/]+$", "project", "删除版本"),
     ("POST", r"^/api/v1/projects/(?P<target>[^/]+)/modules/reorder$", "project", "模块排序"),
+    ("POST", r"^/api/v1/projects/(?P<target>[^/]+)/terminals/adopt$", "project", "维护项目的端"),
     ("POST", r"^/api/v1/projects/(?P<target>[^/]+)/modules/[^/]+/restore$", "project", "恢复模块"),
     ("POST", r"^/api/v1/projects/(?P<target>[^/]+)/modules$", "project", "新建模块"),
     ("PUT", r"^/api/v1/projects/(?P<target>[^/]+)/modules/[^/]+$", "project", "修改/移动模块"),

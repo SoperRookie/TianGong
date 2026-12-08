@@ -9,7 +9,7 @@ import { useScopeStore } from '@/stores/scope'
 import { fmtTime, num, pct } from '@/utils/format'
 import { terminalLabel } from '@/utils/terminals'
 import { TgPanel, TgStat, TgKv, TgBadge, TgTable, TgDialog, TgField, TgEmpty, TgIcon } from '@/components/ui'
-import { taskTitle, isManual, allPoints, pointStats, caseStats } from './taskUtils'
+import { taskTitle, isManual, allPoints, pointStats, caseStats, densityOf } from './taskUtils'
 const props = defineProps({ task: { type: Object, required: true } })
 const emit = defineEmits(['reload'])
 const router = useRouter(), auth = useAuthStore(), ui = useUiStore(), scope = useScopeStore()
@@ -83,6 +83,7 @@ const infoPairs = computed(() => {
   const pairs = [
     ['项目', project.value || '（未指定）'],
     ['路径', isManual(tv) ? '人工用例集（不经 AI）' : c.confirm_points ? '先审核测试点再生成' : '直接生成'],
+    ...(isManual(tv) ? [] : [['颗粒度', densityOf(c)]]),
     ['模型', isManual(tv) ? '—' : `${c.model || '默认模型'} / 评审 ${c.reviewer_model || '同生成模型'}`],
     ['模板', c.template_id || '—'],
     ['知识空间', c.knowledge_space || project.value || '—'],

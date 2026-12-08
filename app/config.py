@@ -94,6 +94,9 @@ class Settings(BaseSettings):
     # 关掉只按章节名关键词判，提取页仍可人工改
     requirement_extract_terminals: bool = True
     analysis_eval_auto_sample: bool = True
+    # 新任务的默认颗粒度：lean 精简（测试点相关规则合写、用例合并、只留核心）/ standard 标准（测试点逐条拆、用例合并）/
+    # detailed 详尽（测试点逐条拆、一个测试点至少一条用例，2026-12 之前的口径）；发起任务时可逐个任务改
+    task_density: str = "lean"
     # 经验延伸：拆解测试点之后再调一次模型，按资深测试经验补需求没写到的场景（并发 / 中断 / 跨天 / 越权 / 脏数据），
     # 条目标「经验延伸」并带依据、待审核；关掉则只在测试点页手动点「经验延伸」时跑
     point_extension: bool = True

@@ -7,6 +7,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useUiStore } from '@/stores/ui'
 import { fmtSize } from '@/utils/format'
 import { TgDialog, TgField, TgTabs, TgIcon } from '@/components/ui'
+import DensityPicker from './DensityPicker.vue'
 const props = defineProps({ modelValue: Boolean })
 const emit = defineEmits(['update:modelValue', 'created'])
 const scope = useScopeStore(), auth = useAuthStore(), ui = useUiStore()
@@ -22,6 +23,7 @@ const templateId = ref(prefs.template_id || '')
 const model = ref(prefs.model || '')
 const reviewer = ref(prefs.reviewer_model || '')
 const confirmPoints = ref(prefs.confirm_points !== false)
+const density = ref(''), defaultDensity = ref('lean')   // 颗粒度：不记到本地偏好，每次从系统默认起
 const asyncMode = ref(prefs.async_mode !== false)
 const knowledgeSpace = ref('')
 const advanced = ref(false)
@@ -39,7 +41,7 @@ onMounted(async () => {
     const [t, m] = await Promise.all([api.get('/api/v1/templates'), api.get('/api/v1/models')])
     templates.value = t.templates || []
     if (!templateId.value || !templates.value.some(x => x.template_id === templateId.value)) templateId.value = t.default_id || templates.value[0]?.template_id || ''
-    models.value = m.models || []
+    models.value = m.models || []; defaultDensity.value = m.default_density || 'lean'
     if (model.value && !models.value.some(x => x.name === model.value)) model.value = ''
     if (reviewer.value && !models.value.some(x => x.name === reviewer.value)) reviewer.value = ''
   } catch (e) { ui.error(e) }
@@ -68,6 +70,7 @@ async function submit() {
   if (knowledgeSpace.value.trim()) fd.append('knowledge_space', knowledgeSpace.value.trim())
   fd.append('template_id', templateId.value)
   fd.append('confirm_points', confirmPoints.value ? 'true' : 'false')
+  if (density.value) fd.append('density', density.value)
   fd.append('async_mode', asyncMode.value ? 'true' : 'false')
   busy.value = true
   try {
@@ -111,6 +114,9 @@ async function submit() {
       <TgField label="生成模型"><select v-model="model" class="select"><option value="">默认模型</option><option v-for="m in models" :key="m.name" :value="m.name">{{ m.name }}{{ m.is_default ? '（默认）' : '' }}</option></select></TgField>
       <TgField label="评审模型"><select v-model="reviewer" class="select"><option value="">同生成模型</option><option v-for="m in models" :key="m.name" :value="m.name">{{ m.name }}</option></select></TgField>
     </div>
+    <TgField label="颗粒度" hint="决定测试点和用例拆多细、出多少条">
+      <DensityPicker v-model="density" :fallback="defaultDensity" />
+    </TgField>
     <div class="row" style="margin-top:4px">
       <label class="row small"><input v-model="confirmPoints" type="checkbox" /> 先审核测试点再生成用例（推荐）</label>
       <label class="row small"><input v-model="asyncMode" type="checkbox" /> 后台执行</label>

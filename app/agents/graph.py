@@ -625,6 +625,9 @@ def build_graph(
             "评审第 {} 轮：{}（问题 {} 条 / 遗漏 {} 条 / 建议 {} 条）",
             rounds, "通过" if passed else "打回", len(issues), len(missing), len(data.get("suggestions", [])),
         )
+        if issues:   # 打回原因进日志：回环不收敛时能直接看出评审在挑什么
+            logger.debug("评审第 {} 轮打回原因：{}", rounds,
+                         "；".join(f"{i.get('case_id', '')} {str(i.get('problem', ''))[:80]}" for i in issues[:8] if isinstance(i, dict)))
         if not passed and rounds >= MAX_REVIEW_ROUNDS:
             # 回环超限强制出稿，未解决项显式标注供人工重点关注
             update["unresolved"] = issues
