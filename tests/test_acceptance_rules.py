@@ -494,3 +494,48 @@ async def test_R25_AI原始_人工修改_AI二次修改_最终通过全部可追
                       json={"kind": "case", "entity_id": uid, "version_no": versions[0]["version_no"]})
     versions = await _versions(client, task_id, uid)
     assert len(versions) == 5 and versions[-1]["source"] == "manual"
+
+
+async def test_使用反馈_认领_同步快照_工时_强制删除计划(client):
+    """2026-12 使用反馈：未分配的用例可认领；源用例改过并重新通过后可手动同步到计划；用例可填预计工时；有执行记录的计划确认后可删。"""
+    task_id, pid = await _approved_task_in_plan(client)
+    detail = (await client.get(f"/api/v1/plans/{pid}")).json()
+    item = detail["items"][0]
+    assert detail["outdated"] == 0 and "drift" not in item
+    # 认领：未分配 → 自己；再认领不重复
+    r = (await client.post(f"/api/v1/plans/{pid}/claim", json={"item_ids": [item["item_id"]]})).json()
+    assert r["claimed"] == 1 and r["plan"]["items"][0]["assignee"] and r["plan"]["items"][0]["assign_log"][-1]["note"] == "认领"
+    assert (await client.post(f"/api/v1/plans/{pid}/claim", json={"item_ids": [item["item_id"]]})).json()["claimed"] == 0
+    # 工时：不改版本、不动审核状态，已通过锁定的也能填
+    case = (await _task(client, task_id))["result"]["cases"][0]
+    r = (await client.post(f"/api/v1/tasks/{task_id}/cases/hours", json={"items": {case["uid"]: 1.5}})).json()
+    after = await _task(client, task_id)
+    assert r["changed"] == 1 and r["total_hours"] == 1.5 and after["result"]["cases"][0]["hours"] == 1.5
+    assert after["result"]["cases"][0]["version"] == case["version"] and after["case_reviews"][case["uid"]]["status"] == "approved"
+    assert (await client.post(f"/api/v1/tasks/{task_id}/cases/hours", json={"items": {case["uid"]: -1}})).status_code == 400
+    # 只填工时也算源用例有更新，可同步
+    assert (await client.get(f"/api/v1/plans/{pid}")).json()["items"][0]["drift"]["state"] == "newer"
+    # 执行一条，再改源用例：没重新通过前不能同步；通过后同步，本轮结果保留并标记按旧内容执行
+    run = (await client.post(f"/api/v1/plans/{pid}/runs", json={"name": "首轮"})).json()
+    rid = run["run"]["run_id"] if "run" in run else run["run_id"]
+    await client.post(f"/api/v1/plans/{pid}/runs/{rid}/results", json={"items": [{"item_id": item["item_id"], "status": "pass"}]})
+    await _review(client, task_id, {"case_id": case["case_id"], "action": "unlock"})
+    cur = (await _task(client, task_id))["result"]["cases"][0]
+    await _review(client, task_id, {"case_id": cur["case_id"], "action": "modify", "base_version": cur["version"], "case": {**cur, "title": "改动后的标题"}})
+    await _review(client, task_id, {"case_id": cur["case_id"], "action": "unlock"})   # 评审里的「修改」即修改并通过，再解锁才是待审
+    d = (await client.get(f"/api/v1/plans/{pid}")).json()
+    assert d["items"][0]["drift"]["state"] == "pending" and d["outdated"] == 0 and d["items"][0]["snapshot"]["title"] != "改动后的标题"
+    r = (await client.post(f"/api/v1/plans/{pid}/cases/sync", json={})).json()
+    assert r["synced"] == 0 and r["skipped"][0]["reason"].startswith("源用例已修改")
+    await _review(client, task_id, {"case_id": cur["case_id"], "action": "approve"})
+    r = (await client.post(f"/api/v1/plans/{pid}/cases/sync", json={})).json()
+    it = r["plan"]["items"][0]
+    assert r["synced"] == 1 and r["retest"] == 1 and it["title"] == it["snapshot"]["title"] == "改动后的标题" and "drift" not in it
+    assert it["snapshot"]["hours"] == 1.5 and it["sync_log"][0]["title"] != "改动后的标题"
+    assert r["plan"]["runs"][0]["results"][item["item_id"]]["stale"] is True
+    # 删除：有执行记录默认拒绝；进行中的轮次不能强删；结束后 force 可删
+    assert (await client.delete(f"/api/v1/plans/{pid}")).status_code == 409
+    assert (await client.delete(f"/api/v1/plans/{pid}", params={"force": "true"})).status_code == 409
+    await client.post(f"/api/v1/plans/{pid}/runs/{rid}/finish", json={})
+    r = await client.delete(f"/api/v1/plans/{pid}", params={"force": "true"})
+    assert r.status_code == 200 and r.json()["runs"] == 1 and (await client.get(f"/api/v1/plans/{pid}")).status_code == 404

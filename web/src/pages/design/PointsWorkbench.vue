@@ -382,7 +382,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
         <template v-if="cur">
           <PointDetail v-if="mode !== 'batchReject'" :p="cur" :log="curLog" :holder="holder" :mode="mode" :can-review="canReview" :can-edit="canEdit" :can-delete="canDelete" :can-ai="canAi" :busy="busy"
             :generated="generatedIds.has(cur.tp_id)" :pending-generation="pendingGen.has(cur.tp_id)" :model="task.context?.model || ''" :terminals="taskTerminals(task)"
-            @approve="approve()" @reject="v => reject(v)" @edit="v => startEdit(typeof v === 'string' ? v : '')" @save="saveEdit" @cancel="mode === 'edit' ? cancelEdit() : (mode = '')" @delete="remove()" @unlock="unlock()" @fix="fixPoints" />
+            @approve="approve()" @reject="v => v ? reject(v) : (mode = 'reject')" @edit="v => startEdit(typeof v === 'string' ? v : '')" @save="saveEdit" @cancel="mode === 'edit' ? cancelEdit() : (mode = '')" @delete="remove()" @unlock="unlock()" @fix="fixPoints" />
           <template v-else>
             <div class="detail-title">批量驳回 {{ checked.size }} 条测试点</div>
             <div class="inline-list mb"><span v-for="id in checkedList" :key="id" class="tag mono">{{ id }}</span></div>

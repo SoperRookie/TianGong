@@ -50,8 +50,9 @@ async function setStatus(p, s, label) {
   try { await api.put(`/api/v1/plans/${p.plan_id}`, { status: s }); ui.toast(`已${label}`); reload(true) } catch (e) { ui.error(e) }
 }
 async function remove(p) {
-  if (!await ui.confirm('删除计划？', `「${p.name}」将被删除，仅系统管理员可删；有执行轮次的计划不可删。`, { ok: '删除', danger: true })) return
-  try { await api.del(`/api/v1/plans/${p.plan_id}`); ui.toast('已删除'); reload(true) } catch (e) { ui.error(e) }
+  const runs = p.summary?.runs || 0
+  if (!await ui.confirm('删除计划？', runs ? `「${p.name}」已有 ${runs} 个执行轮次。删除会连同执行结果、附件和测试报告一起删掉，不能恢复。只是不想再用的话，建议改为「归档」。` : `「${p.name}」将被删除，不能恢复。`, { ok: runs ? '连同执行记录一起删除' : '删除', danger: true })) return
+  try { await api.del(`/api/v1/plans/${p.plan_id}`, undefined, { query: runs ? { force: true } : undefined }); ui.toast('已删除'); reload(true) } catch (e) { ui.error(e) }
 }
 const latest = p => p.summary?.latest_run || null
 function menu(p) {
@@ -64,7 +65,7 @@ function menu(p) {
     if (p.status !== 'archived') items.push({ label: '归档', action: () => setStatus(p, 'archived', '归档') })
     else items.push({ label: '取消归档（置为进行中）', action: () => setStatus(p, 'in_progress', '恢复为进行中') })
   }
-  if (auth.has('data.delete')) items.push({ divider: true }, { label: '删除', danger: true, disabled: (p.summary?.runs || 0) > 0, hint: (p.summary?.runs || 0) > 0 ? '有执行轮次' : '', action: () => remove(p) })
+  items.push({ divider: true }, { label: '删除', danger: true, disabled: !auth.has('data.delete'), hint: auth.has('data.delete') ? '' : '角色没有「删除项目内数据」', action: () => remove(p) })
   return items
 }
 </script>

@@ -103,6 +103,26 @@ async function save() {
     await reload(true); emit('changed')
   } catch (e) { ui.error(e) } finally { saving.value = false }
 }
+/* 批量导入：粘贴路径清单（端/模块/子模块，或按缩进），或从另一个项目复制整棵树；先预览再导入，已有的跳过 */
+const imp = ref({ open: false, mode: 'text', text: '', from: '', firstEnd: true, preview: null, busy: false }), projects = ref([])
+async function openImport() {
+  imp.value = { open: true, mode: 'text', text: '', from: '', firstEnd: true, preview: null, busy: false }
+  try { projects.value = ((await api.get('/api/v1/projects')).projects || []).map(p => p.name).filter(n => n && n !== props.project) } catch { projects.value = [] }
+}
+const impBody = dry => imp.value.mode === 'copy' ? { from_project: imp.value.from, dry_run: dry } : { text: imp.value.text, first_level_terminal: imp.value.firstEnd, dry_run: dry }
+const impReady = computed(() => imp.value.mode === 'copy' ? !!imp.value.from : !!imp.value.text.trim())
+async function runImport(dry) {
+  if (!impReady.value) return ui.toast(imp.value.mode === 'copy' ? '请选择要复制的项目' : '请粘贴要导入的路径', 'warn')
+  imp.value.busy = true
+  try {
+    const r = await api.post(`/api/v1/projects/${seg(props.project)}/modules/import`, impBody(dry))
+    if (dry) { imp.value.preview = r; return }
+    imp.value.open = false
+    ui.toast(`已新建 ${r.created_count} 个${r.skipped ? `，${r.skipped} 行已存在跳过` : ''}${r.errors.length ? `，${r.errors.length} 行失败` : ''}`, r.errors.length ? 'warn' : undefined)
+    await reload(true); emit('changed')
+  } catch (e) { ui.error(e) } finally { imp.value.busy = false }
+}
+watch(() => [imp.value.mode, imp.value.text, imp.value.from, imp.value.firstEnd], () => { imp.value.preview = null })
 async function remove(n) {
   if (!await ui.confirm(isEnd(n) ? '删除端？' : '删除模块？', `「${n.path}」及其子模块将进入回收站，可恢复；被需求 / 用例引用的模块不能永久删除。`, { ok: '删除', danger: true })) return
   act(() => api.del(`/api/v1/projects/${seg(props.project)}/modules/${n.module_id}`), '已移入回收站')
@@ -120,6 +140,7 @@ async function purge(m) {
       <span class="right row">
         <label class="tiny muted row" style="gap:4px;cursor:pointer"><input v-model="showDeleted" type="checkbox" /> 显示回收站</label>
         <button v-if="canManage && looseRoots.length" type="button" class="btn small" title="第一层里还没归端的模块全部设为端" @click="adoptAll">第一层全部设为端（{{ looseRoots.length }}）</button>
+        <button v-if="canManage" type="button" class="btn small" title="粘贴清单一次建好，或从别的项目复制" @click="openImport">批量导入</button>
         <button v-if="canManage" type="button" class="btn small primary" @click="openDlg(null, '', 'terminal')"><TgIcon name="plus" :size="13" /> 新建端</button>
       </span>
     </div>
@@ -165,6 +186,23 @@ async function purge(m) {
         </tbody>
       </table>
     </template>
+    <TgDialog v-model="imp.open" title="批量导入端与模块" :ok="imp.preview ? `导入 ${imp.preview.created_count} 个` : '预览'" :busy="imp.busy" :ok-disabled="!impReady || (imp.preview && !imp.preview.created_count)" wide @ok="runImport(!imp.preview)">
+      <div class="seg" style="margin-bottom:10px"><button type="button" :class="{ on: imp.mode === 'text' }" @click="imp.mode = 'text'">粘贴清单</button><button type="button" :class="{ on: imp.mode === 'copy' }" @click="imp.mode = 'copy'">从其他项目复制</button></div>
+      <template v-if="imp.mode === 'text'">
+        <textarea v-model="imp.text" class="field" rows="10" style="width:100%;font-family:var(--mono, monospace);font-size:12px" placeholder="每行一条，用 / 分层：&#10;H5/登录/短信登录&#10;H5/大厅&#10;游戏后台/活动管理/活动列表&#10;&#10;也可以用缩进（2 个空格一级）：&#10;商户后台&#10;  报表&#10;    日报"></textarea>
+        <label class="row tiny" style="gap:4px;margin-top:6px"><input v-model="imp.firstEnd" type="checkbox" /> 第一层是端（不勾则第一层建成普通模块）</label>
+      </template>
+      <TgField v-else label="复制哪个项目的端与模块">
+        <select v-model="imp.from" class="select"><option value="">请选择项目</option><option v-for="n in projects" :key="n" :value="n">{{ n }}</option></select>
+      </TgField>
+      <div class="tiny muted" style="margin-top:6px">只补本项目还没有的节点；已有的同名节点跳过，不会删除或改动已有内容。连端在内最多 {{ data.max_depth }} 级。</div>
+      <div v-if="imp.preview" class="imp-pre">
+        <b>将新建 {{ imp.preview.created_count }} 个</b>（端 {{ imp.preview.created.filter(x => x.kind === 'terminal').length }}）<template v-if="imp.preview.skipped"> · {{ imp.preview.skipped }} 行已存在</template>
+        <div v-for="x in imp.preview.created.slice(0, 200)" :key="x.path" class="tiny">{{ x.path }}<span v-if="x.kind === 'terminal'" class="badge blue" style="margin-left:6px">端</span></div>
+        <div v-if="imp.preview.created.length > 200" class="tiny muted">… 另有 {{ imp.preview.created.length - 200 }} 个</div>
+        <div v-for="x in imp.preview.errors" :key="'e' + x.path" class="tiny" style="color:var(--red)">{{ x.path }}：{{ x.error }}</div>
+      </div>
+    </TgDialog>
     <TgDialog v-model="dlg" :title="form.kind === 'terminal' ? (editing ? `编辑端 · ${editing.name}` : '新建端') : editing ? `编辑模块 · ${editing.path}` : '新建模块'" :ok="editing ? '保存' : '创建'" :busy="saving" @ok="save">
       <div v-if="form.kind === 'terminal'" class="information" style="margin-bottom:10px"><span>端是项目下的第一层（H5、PC、游戏后台、商户后台、荷官端…），模块建在端下面。名称对得上系统已知的端时，需求提取、测试点和用例会自动归到它。</span></div>
       <TgField v-else label="所属端 / 父级模块" hint="选端或它下面的模块；改父级即移动（连端在内最深不超过 5 级，不能移到自身或子孙下）">
@@ -194,4 +232,5 @@ async function purge(m) {
 .ops { gap: 2px; }
 .ops .btn { height: 24px; padding: 0 6px; font-size: 11.5px; }
 .danger-text { color: var(--red); }
+.imp-pre { margin-top: 10px; padding: 8px 10px; max-height: 220px; overflow: auto; border: 1px solid var(--line-2); border-radius: 4px; font-size: 12.5px; }
 </style>

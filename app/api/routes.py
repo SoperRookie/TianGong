@@ -4,6 +4,8 @@ POST /api/v1/tasks：上传需求（文件/文本）→ 解析 → 三角色编�
 M1 为同步执行；M4 接入 Celery 异步队列与任务进度。
 """
 
+import asyncio
+import copy
 import re
 import uuid
 from datetime import datetime, timezone
@@ -2440,6 +2442,23 @@ class ReviseBody(BaseModel):
     instruction: str
     model: str | None = None           # 缺省沿用任务创建时的模型
     reviewer_model: str | None = None
+    background: bool = False           # True：立即返回，修订在后台跑（用例多时要几分钟，网关等不了那么久会报 524）；进度看任务的 revising / revise_error
+
+
+REVISE_STALE_SECONDS = 45 * 60   # 后台修订超过这么久还没结束（多半是服务重启过）视为已中断，允许重新提交
+_BG_JOBS: set = set()            # 后台协程的强引用，防止被回收
+
+
+def _revising(record) -> dict | None:
+    """任务上还在进行的后台修订；超时的视为已中断。"""
+    r = getattr(record, "revising", None)
+    if not r:
+        return None
+    try:
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(r["at"])).total_seconds()
+    except Exception:
+        return None
+    return r if age < REVISE_STALE_SECONDS else None
 
 
 @router.post("/api/v1/tasks/{task_id}/revise")
@@ -2461,73 +2480,110 @@ async def revise_task(request: Request, task_id: str, body: ReviseBody) -> dict:
         raise HTTPException(status_code=400, detail="修订要求不能为空")
     logger.info("任务 {} 发起修订（第 {} 轮）：{}", task_id, len(record.revisions) + 1, body.instruction)
 
-    ctx = record.context or {}
-    template = request.app.state.templates.get(ctx.get("template_id"))
-    # 评审 Agent 仍可参考历史用例（知识管家时机约束）；知识故障降级不阻塞修订
-    knowledge, snapshot = await _gather_knowledge(
-        request.app, ctx.get("requirement", ""), ("analysis",), ctx.get("knowledge_space")
-    )
-    memory_notes, memory_snapshot = _gather_memories(
-        request.app, ctx.get("requirement", ""), ctx.get("project")
-    )
-    rule_notes, rule_snapshot = _gather_rules(request.app, ctx.get("project"))
-    # 使用习惯沉淀（F-8-2）：跨任务重复的修订指令固化为偏好，后续生成主动满足
-    request.app.state.memory.record_usage("revision", body.instruction, ref=task_id)
-    # 已锁定用例退出 AI 修改队列（需求五十四）：不进入修订上下文，修订后原样合并回来
-    all_cases: list[dict] = record.result["cases"]
-    locked_uids = {uid for uid, s in record.case_reviews.items() if s.get("locked")}
-    unlocked = [c for c in all_cases if str(c.get("uid") or "") not in locked_uids]
-    locked = [c for c in all_cases if str(c.get("uid") or "") in locked_uids]
-    try:
-        result = await run_revision(
-            ctx.get("requirement", ""),
-            cases=unlocked,
-            instruction=body.instruction,
-            llm=request.app.state.llm,
-            model=body.model or ctx.get("model"),
-            reviewer_model=body.reviewer_model or ctx.get("reviewer_model"),
-            template=template,
-            test_points=(record.result or {}).get("test_points") or None,
-            history=[r["instruction"] for r in record.revisions],
-            knowledge_cases=knowledge["cases"],
-            memory_notes=memory_notes,
-            rule_notes=rule_notes,
+    if _revising(record):
+        raise HTTPException(status_code=409, detail=f"这个任务有一轮修订正在进行（{record.revising.get('by') or ''} 发起），等它结束后再提交")
+    operator = _operator(request)
+
+    async def _run() -> dict:
+        ctx = record.context or {}
+        template = request.app.state.templates.get(ctx.get("template_id"))
+        # 评审 Agent 仍可参考历史用例（知识管家时机约束）；知识故障降级不阻塞修订
+        knowledge, snapshot = await _gather_knowledge(
+            request.app, ctx.get("requirement", ""), ("analysis",), ctx.get("knowledge_space")
         )
-    except UnknownModelError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except (MissingAPIKeyError, AllModelsFailedError, LLMOutputError) as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        memory_notes, memory_snapshot = _gather_memories(
+            request.app, ctx.get("requirement", ""), ctx.get("project")
+        )
+        rule_notes, rule_snapshot = _gather_rules(request.app, ctx.get("project"))
+        # 使用习惯沉淀（F-8-2）：跨任务重复的修订指令固化为偏好，后续生成主动满足
+        request.app.state.memory.record_usage("revision", body.instruction, ref=task_id)
+        # 已锁定用例退出 AI 修改队列（需求五十四）：不进入修订上下文，修订后原样合并回来
+        all_cases: list[dict] = record.result["cases"]
+        locked_uids = {uid for uid, s in record.case_reviews.items() if s.get("locked")}
+        unlocked = [c for c in all_cases if str(c.get("uid") or "") not in locked_uids]
+        locked = [c for c in all_cases if str(c.get("uid") or "") in locked_uids]
+        try:
+            result = await run_revision(
+                ctx.get("requirement", ""),
+                cases=unlocked,
+                instruction=body.instruction,
+                llm=request.app.state.llm,
+                model=body.model or ctx.get("model"),
+                reviewer_model=body.reviewer_model or ctx.get("reviewer_model"),
+                template=template,
+                test_points=(record.result or {}).get("test_points") or None,
+                history=[r["instruction"] for r in record.revisions],
+                knowledge_cases=knowledge["cases"],
+                memory_notes=memory_notes,
+                rule_notes=rule_notes,
+            )
+        except UnknownModelError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except (MissingAPIKeyError, AllModelsFailedError, LLMOutputError) as e:
+            raise HTTPException(status_code=502, detail=str(e))
+        # 预计工时是人填的，不交给模型：按 uid 带回修订后的用例
+        hours = {str(c.get("uid") or ""): c.get("hours") for c in unlocked if c.get("hours")}
+        for c in result.cases:
+            if c.uid in hours:
+                c.hours = hours[c.uid]
 
-    if locked:
-        from app.agents.service import _renumber
-        from app.templates import TestCase as _TestCase
+        if locked:
+            from app.agents.service import _renumber
+            from app.templates import TestCase as _TestCase
 
-        result.cases.extend(_TestCase.model_validate(c) for c in locked)
-        # 锁定用例保持原有位置（编号不因修订而漂移）；新生成的用例排在原序列之后
-        order = {str(c.get("uid") or ""): i for i, c in enumerate(all_cases)}
-        result.cases.sort(key=lambda c: order.get(str(c.uid or ""), len(order)))
-        _renumber(result.cases)
+            result.cases.extend(_TestCase.model_validate(c) for c in locked)
+            # 锁定用例保持原有位置（编号不因修订而漂移）；新生成的用例排在原序列之后
+            order = {str(c.get("uid") or ""): i for i, c in enumerate(all_cases)}
+            result.cases.sort(key=lambda c: order.get(str(c.uid or ""), len(order)))
+            _renumber(result.cases)
 
-    task_dir = store.output_dir / task_id
-    response = _finalize_task(
-        store, task_id, task_dir, record.sources, result, template,
-        knowledge=record.knowledge + snapshot, memories=memory_snapshot, rules=rule_snapshot,
-    )
-    saved = store.get(task_id)
-    saved.analysis = record.analysis
-    saved.revisions = record.revisions + [
-        {
-            "by": _operator(request),
-            "instruction": body.instruction,
-            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "passed": result.passed,
-            "review_rounds": result.review_rounds,
-            "case_count": len(result.cases),
-        }
-    ]
-    store.save(saved)
-    response["revision_no"] = len(saved.revisions)
-    return response
+        task_dir = store.output_dir / task_id
+        response = _finalize_task(
+            store, task_id, task_dir, record.sources, result, template,
+            knowledge=record.knowledge + snapshot, memories=memory_snapshot, rules=rule_snapshot,
+        )
+        saved = store.get(task_id)
+        saved.analysis = record.analysis
+        saved.revisions = record.revisions + [
+            {
+                "by": operator,
+                "instruction": body.instruction,
+                "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "passed": result.passed,
+                "review_rounds": result.review_rounds,
+                "case_count": len(result.cases),
+            }
+        ]
+        store.save(saved)
+        response["revision_no"] = len(saved.revisions)
+        return response
+
+    if not body.background:
+        return await _run()
+    record.revising = {"by": operator, "at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "instruction": body.instruction.strip()}
+    record.revise_error = None
+    store.save(record)
+
+    async def _bg() -> None:
+        err = None
+        try:
+            await _run()
+        except HTTPException as e:
+            err = str(e.detail)
+        except Exception as e:   # 后台任务不能把异常丢掉：记到任务上，页面能看到
+            logger.exception("任务 {} 后台修订失败", task_id)
+            err = str(e)[:500]
+        cur = store.get(task_id)
+        if cur is not None:
+            cur.revising = None
+            cur.revise_error = ({"error": err, "instruction": body.instruction.strip(), "by": operator,
+                                 "at": datetime.now(timezone.utc).isoformat(timespec="seconds")} if err else None)
+            store.save(cur)
+
+    job = asyncio.create_task(_bg())
+    _BG_JOBS.add(job)
+    job.add_done_callback(_BG_JOBS.discard)
+    return {"task_id": task_id, "background": True, "revising": record.revising}
 
 
 # 用例字段级驳回定位可选值（完整需求 9.2：标题/前置条件/操作步骤/预期结果/优先级/标签等）
@@ -2923,6 +2979,34 @@ async def add_manual_case(request: Request, task_id: str, body: ManualCaseBody) 
         raise HTTPException(status_code=400, detail=f"用例不合法: {e}")
     request.state.audit_detail = f"新增 {case['case_id']}"
     return {"task_id": task_id, "case": case, "cases": record.result["cases"]}
+
+
+class CaseHoursBody(BaseModel):
+    items: dict[str, float]   # uid -> 预计工时（小时，0 = 清空）
+
+
+@router.post("/api/v1/tasks/{task_id}/cases/hours")
+async def set_case_hours(request: Request, task_id: str, body: CaseHoursBody) -> dict:
+    """填写用例的预计执行工时（小时）。工时是排期用的附加信息：不改版本、不影响审核状态，已通过锁定的用例也能填。"""
+    record = _case_task(request, task_id)
+    by_uid = {str(c.get("uid") or ""): c for c in record.result["cases"]}
+    changed = 0
+    for uid, hours in body.items.items():
+        case = by_uid.get(uid)
+        if case is None:
+            raise HTTPException(status_code=404, detail=f"用例不存在: {uid}")
+        if not (0 <= hours <= 999):
+            raise HTTPException(status_code=400, detail=f"工时须在 0–999 小时之间: {hours}")
+        hours = round(float(hours), 2)
+        if (case.get("hours") or 0) != hours:
+            case["hours"] = hours
+            changed += 1
+    if changed:
+        record.files_dirty = True
+        request.app.state.tasks.save(record)
+    request.state.audit_detail = f"{changed} 条"
+    return {"task_id": task_id, "changed": changed,
+            "total_hours": round(sum(c.get("hours") or 0 for c in record.result["cases"]), 2)}
 
 
 @router.post("/api/v1/tasks/{task_id}/cases/{uid}/copy")
@@ -4860,11 +4944,39 @@ def _approved_cases(record) -> list[dict]:
     ]
 
 
-def _plan_view(plan: dict) -> dict:
+def _plan_item_drift(app, item: dict, cache: dict) -> dict | None:
+    """计划里的用例是加入时的快照。源用例之后又改过时返回 {state, version, reason}：
+    newer = 改过且已重新通过，可同步；pending = 改过但还没重新通过；gone = 源用例已删除。没变返回 None。"""
+    tid = item.get("task_id") or ""
+    if tid not in cache:
+        rec = app.state.tasks.get(tid)
+        cache[tid] = (rec, {str(c.get("uid") or ""): c for c in ((rec.result or {}).get("cases") or [])} if rec else {})
+    rec, by_uid = cache[tid]
+    if rec is None:
+        return None   # 任务已不在（迁移 / 删除）：无从比较，不提示
+    live = by_uid.get(item.get("uid") or "")
+    if live is None:
+        return {"state": "gone", "reason": "源用例已删除"}
+    snap = item.get("snapshot") or {}
+    same = all(live.get(k) == snap.get(k) for k in ("module", "title", "priority", "precondition", "steps", "keywords", "remark", "extras", "hours"))
+    if same:
+        return None
+    ok = (rec.case_reviews.get(item.get("uid") or "") or {}).get("status") == "approved"
+    return {"state": "newer" if ok else "pending", "version": live.get("version") or 1,
+            "reason": "源用例已更新" if ok else "源用例已修改，还没重新通过审核"}
+
+
+def _plan_view(plan: dict, request: Request | None = None) -> dict:
     from app.plans import PLAN_STATUSES, people_summary, plan_summary, run_summary
 
+    items = plan["items"]
+    if request is not None:
+        cache: dict = {}
+        items = [({**i, "drift": d} if (d := _plan_item_drift(request.app, i, cache)) else i) for i in items]
     return {
         **plan,
+        "items": items,
+        "outdated": sum(1 for i in items if (i.get("drift") or {}).get("state") == "newer"),
         "status_label": PLAN_STATUSES.get(plan["status"], plan["status"]),
         "summary": plan_summary(plan),
         "people": people_summary(plan),
@@ -5016,12 +5128,12 @@ async def create_plan(request: Request, body: PlanBody) -> dict:
         raise HTTPException(status_code=400, detail=str(e))
     request.app.state.projects.ensure([plan["project"]], created_by=_operator(request))
     logger.info("测试计划已创建：{}（{} / {}）", plan["plan_id"], plan["name"], plan["project"])
-    return _plan_view(plan)
+    return _plan_view(plan, request)
 
 
 @router.get("/api/v1/plans/{plan_id}")
 async def get_plan(request: Request, plan_id: str) -> dict:
-    return _plan_view(_plan(request, plan_id, "plan.view"))
+    return _plan_view(_plan(request, plan_id, "plan.view"), request)
 
 
 class PlanUpdateBody(BaseModel):
@@ -5042,21 +5154,31 @@ async def update_plan(request: Request, plan_id: str, body: PlanUpdateBody) -> d
     except PlanError as e:
         code = 404 if "不存在" in str(e) else 400
         raise HTTPException(status_code=code, detail=str(e))
-    return _plan_view(plan)
+    return _plan_view(plan, request)
 
 
 @router.delete("/api/v1/plans/{plan_id}")
-async def delete_plan(request: Request, plan_id: str) -> dict:
+async def delete_plan(request: Request, plan_id: str, force: bool = False) -> dict:
+    """删除计划（角色须有「删除项目内数据」）。已有执行记录的默认拒绝；force=true 连同执行轮次、结果、附件与报告一并删除，不可恢复。"""
+    import shutil
+
     from app.plans import PlanError
 
     plan = _plan(request, plan_id, "plan.view")
-    _require_perm(request, "data.delete")  # 测试计划删除仅系统管理员（2026-10-06 决策）
+    _require_perm(request, "data.delete")
+    runs = len(plan["runs"])
+    results = sum(len(r.get("results") or {}) for r in plan["runs"])
+    if any(not r.get("finished_at") for r in plan["runs"]) and force:
+        raise HTTPException(status_code=409, detail="计划还有进行中的执行轮次，请先结束本轮再删除")
     try:
-        request.app.state.plans.delete(plan_id)
+        request.app.state.plans.delete(plan_id, force=force)
     except PlanError as e:
-        raise HTTPException(status_code=409, detail=str(e))
-    logger.info("测试计划已删除：{}（{}）", plan_id, plan["name"])
-    return {"deleted": plan_id}
+        raise HTTPException(status_code=409, detail=f"{e}；确认要连同 {runs} 个执行轮次、{results} 条执行结果一起删除时可强制删除")
+    if runs:
+        shutil.rmtree(get_settings().outputs_dir / "attachments" / plan_id, ignore_errors=True)
+    request.state.audit_detail = f"{plan['name']}（{len(plan['items'])} 条用例" + (f"，连同 {runs} 个执行轮次 {results} 条结果）" if runs else "）")
+    logger.info("测试计划已删除：{}（{}，执行轮次 {}）", plan_id, plan["name"], runs)
+    return {"deleted": plan_id, "runs": runs, "results": results}
 
 
 @router.get("/api/v1/plans/{plan_id}/candidates")
@@ -5156,7 +5278,7 @@ async def add_plan_cases(request: Request, plan_id: str, body: PlanCasesBody) ->
         added.append(item)
     request.app.state.plans.save(plan)
     logger.info("计划 {} 加入用例 {} 条（任务 {}）", plan_id, len(added), body.task_id)
-    return {"added": len(added), "skipped": len(pool) - len(added), "plan": _plan_view(plan)}
+    return {"added": len(added), "skipped": len(pool) - len(added), "plan": _plan_view(plan, request)}
 
 
 class PlanSelectBody(BaseModel):
@@ -5237,7 +5359,78 @@ async def remove_plan_case(request: Request, plan_id: str, item_id: str) -> dict
         raise HTTPException(status_code=409, detail="该用例已有执行记录，不可从计划移除")
     plan["items"].remove(item)
     request.app.state.plans.save(plan)
-    return {"removed": item_id, "plan": _plan_view(plan)}
+    return {"removed": item_id, "plan": _plan_view(plan, request)}
+
+
+class PlanSyncBody(BaseModel):
+    item_ids: list[str] = []   # 空 = 计划里所有「源用例已更新」的用例
+
+
+@router.post("/api/v1/plans/{plan_id}/cases/sync")
+async def sync_plan_cases(request: Request, plan_id: str, body: PlanSyncBody) -> dict:
+    """把计划里的用例快照更新到源用例的最新内容（人工触发；不点就保持加入时的快照）。
+    只同步改过且已重新通过审核的；本轮已打过结果的也会更新内容，结果保留并标「内容已更新，建议复测」。"""
+    from app.versions import latest_version_no
+
+    plan = _plan(request, plan_id, "plan.manage")
+    if plan["status"] == "archived":
+        raise HTTPException(status_code=409, detail="计划已归档，不可再同步用例")
+    want = set(body.item_ids)
+    operator, now, cache = _operator(request), datetime.now(timezone.utc).isoformat(timespec="seconds"), {}
+    active = next((r for r in plan["runs"] if not r.get("finished_at")), None)
+    synced, skipped, retest = [], [], 0
+    for item in plan["items"]:
+        if want and item["item_id"] not in want:
+            continue
+        drift = _plan_item_drift(request.app, item, cache)
+        if drift is None:
+            continue
+        if drift["state"] != "newer":
+            skipped.append({"item_id": item["item_id"], "case_id": item["case_id"], "reason": drift["reason"]})
+            continue
+        live = cache[item["task_id"]][1][item["uid"]]
+        item.setdefault("sync_log", []).append({"from_version": item.get("version_no"), "by": operator, "at": now, "title": item.get("title")})
+        item.update(case_id=str(live.get("case_id") or item["case_id"]), title=live.get("title", ""), module=live.get("module", ""),
+                    priority=live.get("priority", ""), snapshot=copy.deepcopy(live),
+                    version_no=latest_version_no(item["task_id"], "case", item["uid"]))
+        res = (active or {}).get("results", {}).get(item["item_id"])
+        if res:
+            res["stale"] = True   # 结果是按旧内容打的
+            retest += 1
+        synced.append(item["item_id"])
+    if synced:
+        request.app.state.plans.save(plan)
+    request.state.audit_detail = f"同步 {len(synced)} 条，跳过 {len(skipped)} 条" + (f"，{retest} 条本轮已执行建议复测" if retest else "")
+    return {"synced": len(synced), "skipped": skipped, "retest": retest, "plan": _plan_view(plan, request)}
+
+
+class PlanClaimBody(BaseModel):
+    item_ids: list[str]
+
+
+@router.post("/api/v1/plans/{plan_id}/claim")
+async def claim_plan_cases(request: Request, plan_id: str, body: PlanClaimBody) -> dict:
+    """认领：把还没分配执行人的用例分配给自己（有执行权限即可，不需要分配权限）。已分配给别人的不动，作为 conflicts 返回。"""
+    from app.plans import PlanError, assign_items
+
+    plan = _plan(request, plan_id, "exec.run")
+    if plan["status"] == "archived":
+        raise HTTPException(status_code=409, detail="计划已归档，不可再认领")
+    me = _operator(request)
+    if not me:
+        raise HTTPException(status_code=400, detail="未登录，不能认领")
+    ids = list(dict.fromkeys(body.item_ids))
+    try:
+        changed, conflicts = assign_items(plan, ids, me, by=me, expected={i: None for i in ids})
+    except PlanError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    conflicts = [c for c in conflicts if c["assignee"] != me]
+    for item in changed:
+        item["assign_log"][-1]["note"] = "认领"
+    if changed:
+        request.app.state.plans.save(plan)
+    request.state.audit_detail = f"认领 {len(changed)} 条" + (f"，{len(conflicts)} 条已被别人领走" if conflicts else "")
+    return {"claimed": len(changed), "conflicts": conflicts, "plan": _plan_view(plan, request)}
 
 
 class PlanAssignBody(BaseModel):
@@ -5310,7 +5503,7 @@ async def assign_plan_cases(request: Request, plan_id: str, body: PlanAssignBody
         request.app.state.plans.save(plan)
     logger.info("计划 {} 分配 {} 条用例给 {}（操作人 {}，冲突跳过 {} 条）",
                 plan_id, len(changed), assignee, _operator(request), len(conflicts))
-    return {"assigned": len(changed), "conflicts": conflicts, "plan": _plan_view(plan)}
+    return {"assigned": len(changed), "conflicts": conflicts, "plan": _plan_view(plan, request)}
 
 
 # ---- 计划执行（执行轮次挂计划）与执行附件 ----
@@ -5814,16 +6007,18 @@ async def upload_plan_attachment(
 
 
 @router.get("/api/v1/plans/{plan_id}/attachments/{att_id}")
-async def download_plan_attachment(request: Request, plan_id: str, att_id: str) -> FileResponse:
+async def download_plan_attachment(request: Request, plan_id: str, att_id: str, inline: bool = False) -> FileResponse:
     plan = _plan(request, plan_id, "exec.view")
     for run in plan["runs"]:
         for att in run.get("attachments", []):
             if att["att_id"] == att_id:
                 path = Path(att["stored"])
+                if not path.exists():   # 部署目录换过 / 以相对路径启动过：按「输出目录/attachments/计划/轮次/文件名」再找一次
+                    path = get_settings().outputs_dir / "attachments" / plan_id / run["run_id"] / Path(att["stored"]).name
                 if not path.exists():
-                    raise HTTPException(status_code=404, detail="附件文件已不存在")
-                return FileResponse(path, media_type=att.get("content_type"),
-                                    filename=att.get("filename"))
+                    raise HTTPException(status_code=404, detail="附件文件已不存在（服务器上找不到这个文件，可能是换过部署目录或被清理）")
+                return FileResponse(path, media_type=att.get("content_type") or None, filename=att.get("filename"),
+                                    content_disposition_type="inline" if inline else "attachment")
     raise HTTPException(status_code=404, detail=f"附件不存在: {att_id}")
 
 
@@ -8231,6 +8426,99 @@ async def create_module(request: Request, name: str, body: ModuleBody) -> dict:
     except ProjectError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {**m, "path": request.app.state.modules.path(m["module_id"])}
+
+
+class ModuleImportBody(BaseModel):
+    text: str = ""                 # 每行一条路径：端/模块/子模块；也支持用缩进（2 个空格或 Tab 一级）表示层级
+    from_project: str = ""         # 或者从另一个项目整棵复制（端与模块；已有的同名节点跳过）
+    first_level_terminal: bool = True   # 第一层新建的节点是端
+    dry_run: bool = False          # 只预览会新建哪些
+
+
+def _module_import_paths(text: str) -> list[list[str]]:
+    """把粘贴的文本解析成路径列表。两种写法可混用：「H5/登录/短信登录」；或按缩进表示层级。"""
+    out: list[list[str]] = []
+    stack: list[str] = []
+    for raw in (text or "").replace("\r", "").split("\n"):
+        line = raw.replace("\t", "  ").rstrip()
+        if not line.strip() or line.strip().startswith("#"):
+            continue
+        indent = (len(line) - len(line.lstrip(" "))) // 2
+        body = re.sub(r"^[-*·•]\s*", "", line.strip())
+        parts = [x.strip() for x in re.split(r"\s*(?:/|›|>)\s*", body) if x.strip()]
+        if not parts:
+            continue
+        stack = stack[:indent] + parts
+        out.append(list(stack))
+    return out
+
+
+def _module_paths(mstore, project: str) -> dict[tuple, dict]:
+    """项目现有节点：路径元组 -> 节点。"""
+    by_id = {m["module_id"]: m for m in mstore.list(project)}
+    out = {}
+    for m in by_id.values():
+        chain, cur = [], m
+        while cur is not None:
+            chain.append(cur["name"])
+            cur = by_id.get(cur["parent_id"]) if cur["parent_id"] else None
+        out[tuple(chain[::-1])] = m
+    return out
+
+
+@router.post("/api/v1/projects/{name}/modules/import")
+async def import_project_modules(request: Request, name: str, body: ModuleImportBody) -> dict:
+    """批量建端与模块：粘贴路径清单，或从另一个项目复制整棵树。已存在的节点跳过，只补缺的；不删不改已有节点。"""
+    from app.projects import MODULE_MAX_DEPTH, ProjectError
+
+    _require_project(request, name, "version.manage")
+    mstore = request.app.state.modules
+    if body.from_project.strip():
+        src = body.from_project.strip()
+        _require_project(request, src, "version.view")
+        if src == name:
+            raise HTTPException(status_code=400, detail="不能从项目自己复制")
+        src_nodes = _module_paths(mstore, src)
+        paths = sorted((list(k) for k in src_nodes), key=len)
+        ends = {k[0] for k, m in src_nodes.items() if len(k) == 1 and m.get("kind") == "terminal"}
+        is_end = lambda top: top in ends   # noqa: E731  复制时是不是端跟着源项目
+    else:
+        paths = _module_import_paths(body.text)
+        is_end = lambda top: body.first_level_terminal   # noqa: E731
+    if not paths:
+        raise HTTPException(status_code=400, detail="没有可导入的内容：每行写一条路径（端/模块/子模块），或选一个要复制的项目")
+    if len(paths) > 2000:
+        raise HTTPException(status_code=400, detail=f"一次最多导入 2000 行，当前 {len(paths)} 行")
+    existing: dict[tuple, str | None] = {k: m["module_id"] for k, m in _module_paths(mstore, name).items()}
+    created, skipped, errors = [], 0, []
+    operator = _operator(request)
+    for path in paths:
+        if len(path) > MODULE_MAX_DEPTH:
+            errors.append({"path": " / ".join(path), "error": f"超过 {MODULE_MAX_DEPTH} 级"})
+            continue
+        new_here = False
+        for depth in range(1, len(path) + 1):
+            key = tuple(path[:depth])
+            if key in existing:
+                continue
+            kind = "terminal" if depth == 1 and is_end(path[0]) else None
+            if body.dry_run:
+                existing[key] = None
+            else:
+                try:
+                    node = mstore.create(name, path[depth - 1], parent_id=existing.get(key[:-1]), created_by=operator,
+                                         kind=kind, source="import" if kind else None)
+                except ProjectError as e:
+                    errors.append({"path": " / ".join(key), "error": str(e)})
+                    break
+                existing[key] = node["module_id"]
+            created.append({"path": " / ".join(key), "kind": kind or "module"})
+            new_here = True
+        if not new_here:
+            skipped += 1
+    request.state.audit_detail = f"新建 {len(created)} 个（端 {sum(1 for c in created if c['kind'] == 'terminal')}），已存在跳过 {skipped} 行，失败 {len(errors)} 行" + (f"，复制自 {body.from_project}" if body.from_project.strip() else "")
+    return {"created": created, "created_count": len(created), "skipped": skipped, "errors": errors, "dry_run": body.dry_run,
+            "tree": mstore.tree(name)}
 
 
 def _sync_project_terminals(app, item: dict | None, by: str | None = None) -> None:

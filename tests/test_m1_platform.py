@@ -418,3 +418,25 @@ async def test_项目的端_第一层设为端_端下建模块_需求识别的�
     assert names["游戏后台管理"] == ("game_admin", "extracted") and names["现场后台"] == ("现场后台", "extracted")
     tree = (await client.get(f"{base}/modules")).json()["tree"]
     assert [n.get("kind") for n in tree] == ["terminal"] * 5 and tree[1]["children"][0]["name"] == "极速百家乐"
+
+
+async def test_端与模块批量导入_路径与缩进_已有跳过_从别的项目复制(client):
+    await client.post("/api/v1/projects", json={"name": "导入甲"})
+    await client.post("/api/v1/projects", json={"name": "导入乙"})
+    base = "/api/v1/projects/导入甲/modules"
+    text = "H5/登录/短信登录\nH5/大厅\n游戏后台\n  活动管理\n    活动列表\n- 荷官端 › 发牌\n# 注释行\n"
+    pre = (await client.post(f"{base}/import", json={"text": text, "dry_run": True})).json()
+    assert pre["created_count"] == 9 and (await client.get(base)).json()["tree"] == []
+    r = (await client.post(f"{base}/import", json={"text": text})).json()
+    assert r["created_count"] == 9 and r["errors"] == [] and [c["path"] for c in r["created"] if c["kind"] == "terminal"] == ["H5", "游戏后台", "荷官端"]
+    tree = r["tree"]
+    assert [(n["name"], n.get("kind"), n.get("terminal_key")) for n in tree] == [("H5", "terminal", "h5"), ("游戏后台", "terminal", "game_admin"), ("荷官端", "terminal", "荷官端")]
+    assert tree[1]["children"][0]["children"][0]["name"] == "活动列表"
+    # 再导一次：已有的跳过，只补缺的
+    r = (await client.post(f"{base}/import", json={"text": "H5/登录/短信登录\nH5/登录/密码登录"})).json()
+    assert r["created_count"] == 1 and r["skipped"] == 1 and r["created"][0]["path"] == "H5 / 登录 / 密码登录"
+    assert (await client.post(f"{base}/import", json={"text": "a/b/c/d/e/f"})).json()["errors"][0]["error"].startswith("超过")
+    assert (await client.post(f"{base}/import", json={"text": "  \n"})).status_code == 400
+    # 复制到另一个项目：端仍是端
+    r = (await client.post("/api/v1/projects/导入乙/modules/import", json={"from_project": "导入甲"})).json()
+    assert r["created_count"] == 10 and [n.get("kind") for n in r["tree"]] == ["terminal"] * 3
