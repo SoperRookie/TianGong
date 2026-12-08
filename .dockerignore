@@ -16,6 +16,7 @@ config/models.yaml
 outputs
 data
 logs
+mysql
 backups
 uploads
 *.log

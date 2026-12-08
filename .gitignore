@@ -24,6 +24,7 @@ docs/xq/
 uploads/
 outputs/
 logs/
+/mysql/
 /data/
 *.log
 
