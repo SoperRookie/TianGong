@@ -96,6 +96,14 @@ PROMPT_DEFS: list[dict] = [
      "where": "生成阶段注入", "placeholders": ["memories"]},
     {"key": "profile_block", "name": "注入块：项目画像", "kind": "block", "default": P.PROFILE_BLOCK,
      "where": "拆解 / 生成 / 评审 / 查漏 / 补充测试点 / 需求分析全链路注入（项目画像确认生效后）", "placeholders": ["profile"]},
+    {"key": "density_points_lean", "name": "注入块：测试点颗粒度·精简", "kind": "block", "default": P.DENSITY_POINTS_LEAN,
+     "where": "任务颗粒度选「精简」时拼到拆解 / 查漏 / 测试点评审 / 补充 / 对话 / 定点修改 Prompt 末尾：相关规则合写成一条"},
+    {"key": "density_extend_lean", "name": "注入块：经验延伸·精简", "kind": "block", "default": P.DENSITY_EXTEND_LEAN,
+     "where": "任务颗粒度选「精简」时拼到经验延伸 Prompt 末尾：只补高风险场景并限条数"},
+    {"key": "density_cases_merged", "name": "注入块：用例颗粒度·合并", "kind": "block", "default": P.DENSITY_CASES_MERGED,
+     "where": "任务颗粒度选「精简」或「标准」时拼到生成 / 评审 / 用例修改 / 用例对话 Prompt 末尾：一条用例覆盖多个测试点"},
+    {"key": "density_cases_lean", "name": "注入块：用例颗粒度·精简", "kind": "block", "default": P.DENSITY_CASES_LEAN,
+     "where": "任务颗粒度选「精简」时再拼到生成 / 评审 / 用例修改 Prompt 末尾：同页面测试点强制合并、显示类不单独出用例、遗漏只并入不新增"},
     {"key": "profile_extract", "name": "项目画像提炼", "kind": "system", "default": P.PROFILE_EXTRACT_SYSTEM,
      "where": "项目 → 项目画像 → AI 提炼（自动 / 手动），草稿经管理员确认后生效"},
     # 共享片段：多条 Prompt 共用的枚举 / 清单 / 格式只写一份，正文里用「【共享:名称】」引用，prompt_text 取用时展开；改这里全部生效
@@ -322,4 +330,9 @@ def prompt_text(key: str) -> str:
                 blocks[mark], sv = _current.text(skey)
                 note_prompt(skey, sv, "共享片段", "block")
         content = P.expand_shared(content, blocks)
+    if d["kind"] in ("system", "user"):
+        from app.agents.context import density_block_keys
+
+        for bkey in density_block_keys(key):   # 任务颗粒度：按档把注入块拼到末尾（块自身的版本也登记）
+            content += prompt_text(bkey)
     return content

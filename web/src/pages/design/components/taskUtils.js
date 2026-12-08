@@ -143,3 +143,13 @@ export function moduleMatch(m, sel) {
   const parts = String(m).split(/\s*[\/\-›>]\s*/).map(s => s.trim())
   return parts.includes(sel) || parts.join('/') === sel || sel.split('/').every(s => parts.includes(s))
 }
+
+/* 任务颗粒度（发起任务时选，记在任务 context.density；没记录的老任务按详尽） */
+export const DENSITY_ITEMS = [['lean', '精简'], ['standard', '标准'], ['detailed', '详尽']]
+export const DENSITY_LABEL = { lean: '精简', standard: '标准', detailed: '详尽' }
+export const DENSITY_HINT = {
+  lean: '抓核心、条数最少：同一字段 / 功能的相关规则合成一个测试点，一条用例覆盖多个测试点；资金、权限、主流程仍单独成条',
+  standard: '测试点逐条拆（一条只验一个结果，便于核对需求有没有漏），生成用例时把相关测试点合并成一条',
+  detailed: '测试点逐条拆，每个测试点至少一条用例；条数最多，适合资金、结算这类要逐条细测的需求',
+}
+export const densityOf = ctx => DENSITY_LABEL[ctx?.density] || '详尽'

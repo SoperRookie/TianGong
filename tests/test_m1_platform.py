@@ -380,3 +380,41 @@ async def test_项目名含斜杠_编码后各接口可达(client, auth_on):
     assert (await client.get("/api/v1/projects/不存在", headers=admin)).status_code == 404
     await _project(client, admin, "x%2Fy")
     assert (await client.get(f"/api/v1/projects/{quote('x%2Fy', safe='')}", headers=admin)).json()["project"] == "x%2Fy"
+
+
+async def test_项目的端_第一层设为端_端下建模块_需求识别的端自动并入(client):
+    """产品线 › 项目 › 端 › 模块：端是模块树第一层里标成端的节点；老的第一层模块可以设为端；识别到的新端自动加进清单。"""
+    from app.main import app
+
+    await client.post("/api/v1/projects", json={"name": "端项目"})
+    base = "/api/v1/projects/端项目"
+    # 新建端：只能在第一层；名称对得上已知端的用它的 key，对不上的名称即 key
+    h5 = (await client.post(f"{base}/modules", json={"name": "H5端", "kind": "terminal"})).json()
+    dealer = (await client.post(f"{base}/modules", json={"name": "荷官端", "kind": "terminal"})).json()
+    assert h5["kind"] == "terminal" and h5["terminal_key"] == "h5" and dealer["terminal_key"] == "荷官端"
+    sub = (await client.post(f"{base}/modules", json={"name": "登录", "parent_id": h5["module_id"]})).json()
+    assert (await client.post(f"{base}/modules", json={"name": "子端", "kind": "terminal", "parent_id": h5["module_id"]})).status_code == 400
+    # 老数据：第一层的普通模块 → 设为端；端不能移到别的节点下
+    old = (await client.post(f"{base}/modules", json={"name": "商户管理后台"})).json()
+    loose = (await client.post(f"{base}/modules", json={"name": "极速百家乐"})).json()
+    data = (await client.get(f"{base}/terminals")).json()
+    assert [t["name"] for t in data["terminals"]] == ["H5端", "荷官端"] and data["terminals"][0]["modules"] == 1
+    assert [m["name"] for m in data["unassigned"]] == ["商户管理后台", "极速百家乐"]
+    r = (await client.post(f"{base}/terminals/adopt", json={"module_ids": [old["module_id"]]})).json()
+    assert {t["name"]: t["key"] for t in r["terminals"]}["商户管理后台"] == "merchant_admin" and [m["name"] for m in r["unassigned"]] == ["极速百家乐"]
+    assert (await client.post(f"{base}/terminals/adopt", json={"module_ids": [sub["module_id"]]})).status_code == 400   # 不是第一层
+    moved = await client.put(f"{base}/modules/{old['module_id']}", json={"move": True, "parent_id": h5["module_id"]})
+    assert moved.status_code == 400 and "端只能在第一层" in moved.text
+    # 未归端的模块可以移到端下面；取消端后变回普通模块，子模块不动
+    assert (await client.put(f"{base}/modules/{loose['module_id']}", json={"move": True, "parent_id": dealer["module_id"]})).status_code == 200
+    r = (await client.post(f"{base}/terminals/adopt", json={"unset_ids": [old["module_id"]]})).json()
+    assert [m["name"] for m in r["unassigned"]] == ["商户管理后台"]
+    r = (await client.post(f"{base}/terminals/adopt", json={"all_roots": True})).json()
+    assert r["unassigned"] == [] and len(r["terminals"]) == 3
+    # 需求里识别到的端：清单里没有的自动建（通用 / 其他 / PC/H5 通用不建），已有的不重复
+    app.state.modules.ensure_terminals("端项目", ["h5", "game_admin", "现场后台", "common", "other", "pc_h5", "荷官端"], created_by="u")
+    names = {t["name"]: (t["key"], t["source"]) for t in (await client.get(f"{base}/terminals")).json()["terminals"]}
+    assert set(names) == {"H5端", "荷官端", "商户管理后台", "游戏后台管理", "现场后台"}
+    assert names["游戏后台管理"] == ("game_admin", "extracted") and names["现场后台"] == ("现场后台", "extracted")
+    tree = (await client.get(f"{base}/modules")).json()["tree"]
+    assert [n.get("kind") for n in tree] == ["terminal"] * 5 and tree[1]["children"][0]["name"] == "极速百家乐"

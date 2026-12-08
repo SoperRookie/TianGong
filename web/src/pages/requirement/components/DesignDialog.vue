@@ -6,11 +6,12 @@ import { api } from '@/api/client'
 import { useUiStore } from '@/stores/ui'
 import { TgDialog, TgField } from '@/components/ui'
 import { useModels, useTemplates, withContentWarning } from './reqUtil'
+import DensityPicker from '@/pages/design/components/DensityPicker.vue'
 const props = defineProps({ modelValue: Boolean, reqs: { type: Array, default: () => [] } })
 const emit = defineEmits(['update:modelValue', 'done'])
 const router = useRouter(), ui = useUiStore()
 const models = useModels(), templates = useTemplates()
-const form = ref({ template_id: '', model: '', reviewer_model: '', confirm_points: true, async_mode: true, knowledge_space: '' })
+const form = ref({ template_id: '', model: '', reviewer_model: '', confirm_points: true, async_mode: true, knowledge_space: '', density: '' })
 const advanced = ref(false), busy = ref(false)
 const multi = computed(() => props.reqs.length > 1)
 const blocked = computed(() => props.reqs.filter(r => r.blocking_questions))
@@ -22,7 +23,7 @@ async function submit() {
   if (!props.reqs.length) return
   if (projects.value.length > 1) return ui.toast(`所选需求须属于同一项目（当前涉及：${projects.value.join('、')}）`, { kind: 'warn' })
   busy.value = true
-  const body = { template_id: form.value.template_id || null, model: form.value.model || null, reviewer_model: form.value.reviewer_model || null, confirm_points: form.value.confirm_points, async_mode: form.value.async_mode, knowledge_space: form.value.knowledge_space.trim() || null }
+  const body = { template_id: form.value.template_id || null, model: form.value.model || null, reviewer_model: form.value.reviewer_model || null, confirm_points: form.value.confirm_points, async_mode: form.value.async_mode, knowledge_space: form.value.knowledge_space.trim() || null, density: form.value.density || null }
   try {
     const r = await withContentWarning(ignore => multi.value
       ? api.post('/api/v1/requirements/design', { ...body, req_ids: props.reqs.map(x => x.req_id), ignore_warnings: ignore })
@@ -54,6 +55,9 @@ async function submit() {
         <select v-model="form.reviewer_model" class="select"><option value="">同生成模型</option><option v-for="m in models?.models || []" :key="m.name" :value="m.name">{{ m.name }}</option></select>
       </TgField>
     </div>
+    <TgField label="颗粒度" hint="决定测试点和用例拆多细、出多少条" style="margin-bottom:10px">
+      <DensityPicker v-model="form.density" :fallback="models?.default_density || 'lean'" />
+    </TgField>
     <button type="button" class="btn ghost small" @click="advanced = !advanced">{{ advanced ? '收起高级选项' : '高级选项 ▾' }}</button>
     <div v-if="advanced" class="mt">
       <label class="row" style="margin-bottom:8px"><input type="checkbox" v-model="form.confirm_points" /> 拆解确认：先生成测试点，人工审核通过后再生成用例（推荐）</label>

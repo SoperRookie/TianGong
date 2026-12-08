@@ -16,6 +16,7 @@ const { data: kpi } = useLoad(() => api.get('/api/v1/reports/summary', { days: 0
 const { data: tasks } = useLoad(() => api.get('/api/v1/tasks', { project: props.project, limit: 6 }), { deps: [() => props.project] })
 const { data: reqs } = useLoad(() => api.get('/api/v1/requirements', { project: props.project }), { deps: [() => props.project] })
 const { data: plans } = useLoad(() => api.get('/api/v1/plans', { project: props.project }), { deps: [() => props.project] })
+const { data: ends } = useLoad(() => api.get(`/api/v1/projects/${encodeURIComponent(props.project)}/terminals`).catch(() => null), { deps: [() => props.project] })   // 本项目的端
 const r = computed(() => props.row || {})
 const failCnt = computed(() => (r.value.executed || 0) - (r.value.exec_pass || 0))
 const stages = computed(() => [
@@ -68,6 +69,15 @@ function go(name, query) { if (scope.project !== props.project) scope.setProject
         <template #actions><button v-if="auth.can(project, 'project.edit')" type="button" class="btn small ghost" @click="emit('tab', 'settings')">编辑</button></template>
         <TgKv :pairs="[['编码', r.code || '—'], ['产品线', r.business_line || '未归属'], ['负责人', r.owner || '—'], ['我的角色', roleLabel(detail?.my_role || r.my_role) || '—'], ['成员', `${r.member_count ?? 0} 人`], ['版本 / 模块', `${detail?.versions ?? '—'} / ${detail?.modules ?? '—'}`], ['创建', `${fmtTime(r.created_at)} · ${r.created_by || '—'}`], ['更新', `${fmtTime(r.updated_at)} · ${r.updated_by || '—'}`], ['自动沉淀', r.knowledge_auto === false ? '关闭' : '开启'], ['项目画像', r.profile?.active ? `v${r.profile.version} 已生效${r.profile.draft ? ' · 有草稿待确认' : ''}` : (r.profile?.draft ? '有草稿待确认' : '尚未生效')]]" />
         <div v-if="r.description" class="source-block mt" style="white-space:pre-wrap">{{ r.description }}</div>
+      </TgPanel>
+      <TgPanel title="端" :hint="`${(ends?.terminals || []).length} 个`">
+        <template #actions><a class="link small" @click="emit('tab', 'modules')">管理端与模块 ›</a></template>
+        <div v-if="(ends?.terminals || []).length" class="row" style="flex-wrap:wrap;gap:6px">
+          <span v-for="t in ends.terminals" :key="t.module_id" class="badge blue" :title="`${t.modules} 个模块${t.requirements ? ` · ${t.requirements} 条需求涉及` : ''}`">{{ t.name }} · {{ t.modules }}</span>
+        </div>
+        <div v-else class="muted small">还没有端。产品线 › 项目 › 端 › 模块：先建端，再在端下面建模块。</div>
+        <div v-if="(ends?.unassigned || []).length" class="tiny muted" style="margin-top:6px">第一层还有 {{ ends.unassigned.length }} 个模块没有归端</div>
+        <div v-if="(ends?.suggestions || []).length" class="tiny muted" style="margin-top:6px">需求里识别到但还没加入的端：{{ ends.suggestions.map(x => x.label).join('、') }}</div>
       </TgPanel>
       <TgPanel title="需求" :hint="`${reqs?.total ?? (reqs?.requirements || []).length} 条`">
         <template #actions><button type="button" class="btn small ghost" @click="go('requirements')">需求列表 ›</button></template>

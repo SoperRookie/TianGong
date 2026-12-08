@@ -26,7 +26,7 @@ const route = useRoute(), router = useRouter(), scope = useScopeStore(), auth = 
 const { canDelete, toggleFavorite, setStatus, isProjectAdmin } = useProjectActions()
 const name = computed(() => String(route.params.name || ''))
 const legacy = computed(() => name.value === UNASSIGNED)
-const TABS = [['overview', '概览'], ['members', '成员'], ['versions', '版本'], ['modules', '模块'], ['profile', '项目画像'], ['dependencies', '依赖关系'], ['coverage', '覆盖追溯'], ['knowledge', '知识回溯'], ['settings', '设置']]
+const TABS = [['overview', '概览'], ['members', '成员'], ['versions', '版本'], ['modules', '端与模块'], ['profile', '项目画像'], ['dependencies', '依赖关系'], ['coverage', '覆盖追溯'], ['knowledge', '知识回溯'], ['settings', '设置']]
 const sub = computed({ get: () => (legacy.value ? 'overview' : (TABS.some(t => t[0] === route.params.sub) ? route.params.sub : 'overview')), set: v => router.replace({ name: 'project-detail', params: { name: name.value, sub: v === 'overview' ? undefined : v } }) })
 const { data: detail, loading, error, reload } = useLoad(() => legacy.value ? Promise.resolve(null) : api.get(`/api/v1/projects/${seg(name.value)}`), { deps: [name] })
 /** 列表行统计（任务 / 用例 / 审核分布）来自 /projects 聚合，详情接口统计为 0，所以优先取 scope.projects 的行 */
@@ -85,7 +85,7 @@ const more = computed(() => {
   </template>
   <MembersTab v-else-if="sub === 'members'" :project="name" @changed="refresh" />
   <VersionsTab v-else-if="sub === 'versions'" :project="name" @changed="reload(true)" />
-  <TgPanel v-else-if="sub === 'modules'" title="模块树" hint="每项目独立，最多 5 级；第一层建议对应端（H5 / 游戏后台管理 / 商户后台）；逻辑删除可恢复，被需求 / 用例引用的不可物理删除；同级拖动或上下移动排序">
+  <TgPanel v-else-if="sub === 'modules'" title="端与模块" hint="产品线 › 项目 › 端 › 模块：第一层是端，模块建在端下面，连端在内最多 5 级；逻辑删除可恢复，被需求 / 用例引用的不可物理删除；同级拖动或上下移动排序">
     <ModuleTree :project="name" :can-manage="auth.can(name, 'version.manage') && row.status !== 'archived'" :can-delete="canDelete" :is-project-admin="isProjectAdmin(name)" @changed="onModulesChanged" />
   </TgPanel>
   <ProfileTab v-else-if="sub === 'profile'" :project="name" @changed="refresh" @tab="sub = $event" />
