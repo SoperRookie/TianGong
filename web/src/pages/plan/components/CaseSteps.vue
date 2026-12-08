@@ -21,7 +21,7 @@ const mark = i => {
     </tbody>
   </table>
   <div v-if="snapshot?.expected" class="tiny" style="margin-top:6px"><b>总体预期：</b>{{ snapshot.expected }}</div>
-  <div class="tiny muted" style="margin-top:6px">关键词：{{ snapshot?.keywords || '—' }}<template v-if="snapshot?.remark"> · 备注：{{ snapshot.remark }}</template> · 来源测试点 {{ (snapshot?.point_ids || []).join(' ') || '—' }}</div>
+  <div class="tiny muted" style="margin-top:6px"><template v-if="snapshot?.hours">预计工时 <b>{{ snapshot.hours }}</b> 小时 · </template>关键词：{{ snapshot?.keywords || '—' }}<template v-if="snapshot?.remark"> · 备注：{{ snapshot.remark }}</template> · 来源测试点 {{ (snapshot?.point_ids || []).join(' ') || '—' }}</div>
 </template>
 <style scoped>
 .r { font-size: 11px; font-weight: 700; min-width: 30px; display: inline-block; text-align: center; border-radius: 3px; padding: 2px 4px; }

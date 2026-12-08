@@ -30,6 +30,15 @@ const cnt = s => props.plan.items.filter(i => s === 'todo' ? !results.value[i.it
 const segItems = computed(() => [['', '全部', props.plan.items.length], ['mine', '分配给我', cnt('mine')], ['todo', '本轮未执行', cnt('todo')], ['pass', '通过', cnt('pass')], ['fail', '失败', cnt('fail')], ['blocked', '阻塞', cnt('blocked')], ['skipped', '跳过', cnt('skipped')]])
 const cols = [{ key: 'case_id', title: '编号 / 版本', w: '190px' }, { key: 'title', title: '标题' }, { key: 'module', title: '模块', w: '170px' }, { key: 'priority', title: '优先级', w: '64px' }, { key: 'assignee', title: '执行人', w: '120px' }, { key: 'result', title: '最近结果', w: '160px' }, { key: 'ops', title: '操作', w: '100px' }]
 const viewing = ref(null)
+const newer = computed(() => props.plan.items.filter(i => i.drift?.state === 'newer'))
+async function sync(ids) {
+  const n = ids ? ids.length : newer.value.length
+  if (!await ui.confirm('更新到最新内容？', `把 ${n} 条用例的内容更新到源用例的最新版本（已改过并重新通过审核的）。进行中的轮次里已记录的结果保留，会标「按旧内容执行，建议复测」。`, { ok: `更新 ${n} 条` })) return
+  try {
+    const r = await api.post(`/api/v1/plans/${props.plan.plan_id}/cases/sync`, { item_ids: ids || [] })
+    ui.toast(`已更新 ${r.synced} 条${r.retest ? `，其中 ${r.retest} 条本轮已执行，建议复测` : ''}`); viewing.value = null; emit('reload')
+  } catch (e) { ui.error(e) }
+}
 async function remove(i) {
   if (!await ui.confirm('从计划移出？', `「${i.case_id} ${i.title}」将从计划移出（快照删除，不影响正式用例）。`, { ok: '移出', danger: true })) return
   try { await api.del(`/api/v1/plans/${props.plan.plan_id}/cases/${i.item_id}`); ui.toast('已移出'); emit('reload') } catch (e) { ui.error(e) }
@@ -46,8 +55,9 @@ const assignTitle = i => (i.assign_log || []).map(l => `${l.prev || '—'} → $
     <span class="grow" /><span class="small muted">{{ rows.length }} / {{ plan.items.length }} 条</span>
     <button v-if="canManage" type="button" class="btn small" @click="emit('go', 'candidates')">＋ 加入用例</button>
   </div>
+  <div v-if="newer.length" class="information" style="margin-bottom:10px"><span>有 {{ newer.length }} 条用例的源用例在加入计划后改过并重新通过了审核，计划里还是加入时的内容。<a v-if="canManage" class="link" @click="sync(null)">全部更新到最新内容</a></span></div>
   <TgTable :cols="cols" :rows="pageRows" row-key="item_id" dense empty="计划内还没有用例" :empty-hint="canManage ? '去「候选池」页签加入已通过的正式用例，或让 AI 挑选。' : ''">
-    <template #cell-case_id="{ row }"><span class="mono">{{ row.case_id }}</span><div class="sub">快照 v{{ row.version_no }} · 加入 {{ row.added_by }} {{ fmtTime(row.added_at).slice(0, 10) }}</div></template>
+    <template #cell-case_id="{ row }"><span class="mono">{{ row.case_id }}</span><div class="sub">快照 v{{ row.version_no }} · 加入 {{ row.added_by }} {{ fmtTime(row.added_at).slice(0, 10) }}<span v-if="row.drift" class="tag" :class="{ warn: row.drift.state === 'newer' }" style="margin-left:4px" :title="row.drift.reason">{{ row.drift.state === 'newer' ? '有更新' : row.drift.state === 'gone' ? '源已删' : '修改待审' }}</span></div></template>
     <template #cell-title="{ row }"><span class="link" style="font-weight:600" @click="viewing = row">{{ row.title }}</span></template>
     <template #cell-module="{ row }"><span class="small">{{ row.module || '—' }}</span></template>
     <template #cell-priority="{ row }"><TgPrio :p="row.priority" /></template>
@@ -60,7 +70,7 @@ const assignTitle = i => (i.assign_log || []).map(l => `${l.prev || '—'} → $
       <span v-else class="muted">{{ latest ? '未执行' : '—' }}</span>
     </template>
     <template #cell-ops="{ row }">
-      <span class="link" @click="viewing = row">查看</span>
+      <span class="link" @click="viewing = row">查看</span><span v-if="canManage && row.drift?.state === 'newer'" class="link" style="margin-left:6px" @click="sync([row.item_id])">更新</span>
       <template v-if="canManage"> <span v-if="hasRecord(row)" class="muted tiny" style="margin-left:6px" title="有执行记录不可移出">移出</span><span v-else class="link" style="margin-left:6px" @click="remove(row)">移出</span></template>
     </template>
   </TgTable>

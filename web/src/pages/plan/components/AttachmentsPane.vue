@@ -4,7 +4,7 @@ import { ref, computed, watch } from 'vue'
 import { api } from '@/api/client'
 import { useUiStore } from '@/stores/ui'
 import { fmtTime, fmtSize } from '@/utils/format'
-import { TgTable, TgEmpty, TgIcon } from '@/components/ui'
+import { TgTable, TgEmpty, TgIcon, TgAttachPreview } from '@/components/ui'
 const props = defineProps({ plan: { type: Object, required: true }, canAttach: Boolean, runId: { type: String, default: '' } })
 const emit = defineEmits(['reload'])
 const ui = useUiStore()
@@ -29,6 +29,7 @@ async function upload(files) {
 }
 function onDrop(e) { dragging.value = false; upload(e.dataTransfer?.files) }
 async function download(a) { try { await api.download(`${base.value}/attachments/${a.att_id}`, a.filename) } catch (e) { ui.error(e) } }
+const preview = ref(null)
 const canUpload = computed(() => props.canAttach && run.value && !run.value.finished_at && props.plan.status !== 'archived')
 </script>
 <template>
@@ -45,12 +46,13 @@ const canUpload = computed(() => props.canAttach && run.value && !run.value.fini
     </div>
     <div v-if="canUpload" class="drop" :class="{ on: dragging }" @dragover.prevent="dragging = true" @dragleave="dragging = false" @drop.prevent="onDrop"><TgIcon name="upload" :size="14" /> 拖放文件到这里 · 多文件 · 不限格式 · 单文件 ≤ 200MB · 图片类会被失败归因读取</div>
     <TgTable class="mt" :cols="cols" :rows="rows" row-key="att_id" dense empty="本轮还没有附件">
-      <template #cell-filename="{ row }"><span class="link" @click="download(row)">{{ row.filename }}</span></template>
+      <template #cell-filename="{ row }"><span class="link" title="点击预览" @click="preview = row">{{ row.filename }}</span> <span class="link tiny" style="margin-left:6px" @click="download(row)">下载</span></template>
       <template #cell-kind="{ row }"><span class="tag">{{ KIND[row.kind] || row.kind }}</span></template>
       <template #cell-size="{ row }">{{ fmtSize(row.size) }}</template>
       <template #cell-item="{ row }"><template v-if="row.item"><span class="mono">{{ row.item.case_id }}</span><div class="sub">{{ row.item.title }}</div></template><span v-else class="muted">整轮</span></template>
       <template #cell-by="{ row }">{{ row.by }}<div class="sub">{{ fmtTime(row.at) }}</div></template>
     </TgTable>
+    <TgAttachPreview v-model="preview" :list="rows" :url="a => `${base}/attachments/${a.att_id}`" />
   </template>
 </template>
 <style scoped>

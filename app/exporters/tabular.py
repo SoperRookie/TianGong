@@ -41,8 +41,15 @@ _CANONICAL_GETTERS: dict[str, Callable[[TestCase], str]] = {
 _TRACE_HEADER = "来源测试点"
 
 
-def _headers(template: CustomTemplate) -> list[str]:
-    return [col.name for col in template.columns] + [_TRACE_HEADER]
+_HOURS_HEADER = "预计工时(h)"   # 只在有用例填了工时时追加这一列
+
+
+def _has_hours(cases) -> bool:
+    return any(getattr(c, "hours", 0) for c in cases)
+
+
+def _headers(template: CustomTemplate, cases=()) -> list[str]:
+    return [col.name for col in template.columns] + [_TRACE_HEADER] + ([_HOURS_HEADER] if _has_hours(cases) else [])
 
 
 _CONTROL_RE = __import__("re").compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -59,12 +66,15 @@ def safe_cell(value) -> str:
 
 def _rows(cases: list[TestCase], template: CustomTemplate) -> list[list[str]]:
     rows = []
+    hours = _has_hours(cases)
     for case in cases:
         row = []
         for col in template.columns:
             getter = _CANONICAL_GETTERS.get(col.maps_to)
             row.append(safe_cell(getter(case) if getter else case.extras.get(col.name, "")))
         row.append(safe_cell("、".join(str(x) for x in (case.point_ids or []))))
+        if hours:
+            row.append(safe_cell(f"{case.hours:g}" if case.hours else ""))
         rows.append(row)
     return rows
 
@@ -73,7 +83,7 @@ def export_excel(
     cases: list[TestCase], path: str | Path, template: CustomTemplate | None = None
 ) -> Path:
     template = template or builtin_default_template()
-    headers = _headers(template)
+    headers = _headers(template, cases)
     path = Path(path)
     wb = Workbook()
     ws = wb.active
@@ -128,7 +138,7 @@ def export_csv(
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow([safe_cell(h) for h in _headers(template)])
+        writer.writerow([safe_cell(h) for h in _headers(template, cases)])
         writer.writerows(_rows(cases, template))
     return path
 

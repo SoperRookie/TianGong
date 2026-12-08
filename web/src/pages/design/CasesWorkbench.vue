@@ -127,6 +127,10 @@ async function submitDraft(c = cur.value) {
   if (!c || c.st !== 'draft') return
   try { await review([{ case_id: c.case_id, action: 'submit' }]); session.done(`提交评审 ${c.case_id}`); session.note(`${c.case_id} 已提交评审（草稿 → 待审核）`) } catch (e) { fail(e, '提交') }
 }
+async function saveHours(hours, c = cur.value) {
+  if (!c) return
+  try { await api.post(`/api/v1/tasks/${tid.value}/cases/hours`, { items: { [c.uid]: hours } }); await reload(true); session.note(`${c.case_id} 预计工时 ${hours || '已清空'}${hours ? ' 小时' : ''}`) } catch (e) { fail(e, '保存工时') }
+}
 async function reject(payload, c = cur.value) {
   if (!c) return
   const nx = nextOf(c)
@@ -349,7 +353,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
       <template v-if="tab === 'cases'" #detail>
         <template v-if="cur">
           <CaseDetail v-if="mode !== 'batchReject'" :c="cur" :log="curLog" :holder="holder" :point-text="pointText" :mode="mode" :can-review="canReview" :can-edit="canEdit" :can-delete="canDelete" :can-ai="canAi" :busy="busy"
-            @approve="approve()" @submit="submitDraft()" @reject="v => reject(v)" @edit="startEdit" @save="saveEdit" @cancel="mode === 'edit' ? cancelEdit() : (mode = '')" @delete="remove()" @unlock="unlock()" @copy="copyCase()" @fix="fixCases" />
+            @approve="approve()" @submit="submitDraft()" @reject="v => v ? reject(v) : (mode = 'reject')" @hours="saveHours" @edit="startEdit" @save="saveEdit" @cancel="mode === 'edit' ? cancelEdit() : (mode = '')" @delete="remove()" @unlock="unlock()" @copy="copyCase()" @fix="fixCases" />
           <template v-else>
             <div class="detail-title">批量驳回 {{ checked.size }} 条用例</div>
             <div class="inline-list mb"><span v-for="c in checkedCases" :key="c.uid" class="tag mono">{{ c.case_id }}</span></div>

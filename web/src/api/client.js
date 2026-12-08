@@ -71,6 +71,15 @@ export const api = {
     setTimeout(() => { URL.revokeObjectURL(url); a.remove() }, 1000)
     return name
   },
+  /** 取二进制（页面内预览附件用）：带登录凭证 */
+  async blob(path, query) {
+    const resp = await request(path, { query, raw: true })
+    if (!resp.ok) {
+      const d = await resp.json().catch(() => ({}))
+      throw new ApiError(d.detail || resp.statusText, resp.status, d)
+    }
+    return resp.blob()
+  },
   /** 取文本（如 report.md） */
   async text(path, query) {
     const resp = await request(path, { query, raw: true })

@@ -9,7 +9,7 @@ import { useUiStore } from '@/stores/ui'
 import { useKeys } from '@/utils/useKeys'
 import { fmtTime, fmtSize } from '@/utils/format'
 import { FAIL_REASONS, EXEC_STATUSES } from '@/utils/consts'
-import { TgBadge, TgPrio, TgSeg, TgEmpty, TgIcon } from '@/components/ui'
+import { TgBadge, TgPrio, TgSeg, TgEmpty, TgIcon, TgAttachPreview } from '@/components/ui'
 import CaseSteps from './components/CaseSteps.vue'
 import TriageBox from './components/TriageBox.vue'
 
@@ -26,6 +26,7 @@ const project = computed(() => plan.value?.project || '')
 const canRun = computed(() => auth.can(project.value, 'exec.run'))
 const canAttach = computed(() => auth.can(project.value, 'exec.attach'))
 const canProxy = computed(() => auth.can(project.value, 'plan.assign'))
+const canManage = computed(() => auth.can(project.value, 'plan.manage') && plan.value?.status !== 'archived')
 const active = computed(() => !!run.value && !run.value.finished_at)
 const items = computed(() => plan.value?.items || [])
 const total = computed(() => items.value.length)
@@ -34,12 +35,13 @@ const counts = computed(() => { const c = { pass: 0, fail: 0, blocked: 0, skippe
 const passRate = computed(() => done.value ? (100 * counts.value.pass / done.value).toFixed(1) + '%' : '—')
 
 /* 筛选与分组 */
-const filter = ref(String(route.query.f || '')), mine = ref(route.query.mine !== '0')
+const filter = ref(String(route.query.f || '')), mine = ref(route.query.mine !== '0'), kw = ref('')
 const segItems = computed(() => [['', '全部', total.value], ['todo', '待执行', total.value - done.value], ['pass', '通过', counts.value.pass], ['fail', '失败', counts.value.fail], ['blocked', '阻塞', counts.value.blocked], ['skipped', '跳过', counts.value.skipped]])
 const isMine = i => !i.assignee || i.assignee === auth.me
 const list = computed(() => items.value.filter(i => {
   const r = results.value[i.item_id]
   if (mine.value && !isMine(i)) return false
+  if (kw.value.trim() && !`${i.case_id} ${i.title} ${i.module} ${i.snapshot?.keywords || ''}`.toLowerCase().includes(kw.value.trim().toLowerCase())) return false
   if (filter.value === 'todo') return !r
   if (filter.value) return r?.status === filter.value
   return true
@@ -55,6 +57,28 @@ watch(list, l => { if (!l.length) return; if (!selId.value || !l.some(i => i.ite
 watch(selId, v => { if (v !== String(route.query.sel || '')) router.replace({ query: { ...route.query, sel: v || undefined } }); failOpen.value = false; blockOpen.value = false; triageOpen.value = !!(results.value[v]?.triage); nextTick(() => document.querySelector(`[data-item="${v}"]`)?.scrollIntoView({ block: 'nearest' })) })
 function move(d) { const l = list.value; if (!l.length) return; const i = l.findIndex(x => x.item_id === selId.value); selId.value = l[Math.max(0, Math.min(l.length - 1, i + d))].item_id }
 function nextTodo() { const l = list.value, i = l.findIndex(x => x.item_id === selId.value); const nx = l.slice(i + 1).find(x => !results.value[x.item_id]) || l.find(x => !results.value[x.item_id]); if (nx) selId.value = nx.item_id }
+
+/* 认领：未分配的用例先领到自己名下（不用先执行，也不用回计划里分配） */
+const unclaimed = computed(() => list.value.filter(i => !i.assignee))
+const canClaim = computed(() => canRun.value && plan.value?.status !== 'archived')
+async function claim(ids) {
+  if (!ids.length) return
+  if (ids.length > 1 && !await ui.confirm('认领这些用例？', `把当前筛选里还没分配执行人的 ${ids.length} 条用例都分配给自己。已经分配给别人的不动。`, { ok: `认领 ${ids.length} 条` })) return
+  try {
+    const r = await api.post(`/api/v1/plans/${id.value}/claim`, { item_ids: ids })
+    ui.toast(`已认领 ${r.claimed} 条${r.conflicts?.length ? `，${r.conflicts.length} 条刚被别人领走` : ''}`, r.conflicts?.length ? 'warn' : undefined)
+    await reload(true)
+  } catch (e) { ui.error(e) }
+}
+/* 源用例改过并重新通过：手动把计划里的快照更新到最新内容 */
+async function syncItem(i) {
+  const done = !!results.value[i.item_id]
+  if (!await ui.confirm('更新到最新内容？', `「${i.case_id}」的源用例已经改过并重新通过。更新后这里显示最新内容${done ? '；本轮已记录的结果保留，但它是按旧内容执行的，建议复测' : ''}。`, { ok: '更新' })) return
+  try { await api.post(`/api/v1/plans/${id.value}/cases/sync`, { item_ids: [i.item_id] }); ui.toast('已更新到最新内容'); await reload(true) } catch (e) { ui.error(e) }
+}
+const totalHours = computed(() => Math.round(items.value.reduce((s, i) => s + (Number(i.snapshot?.hours) || 0), 0) * 100) / 100)
+const leftHours = computed(() => Math.round(items.value.filter(i => !results.value[i.item_id]).reduce((s, i) => s + (Number(i.snapshot?.hours) || 0), 0) * 100) / 100)
+const preview = ref(null)
 
 /* 能否对当前用例打结果 */
 const lock = computed(() => {
@@ -116,7 +140,6 @@ async function uploadFiles(files, itemId) {
   if (fileInput.value) fileInput.value.value = ''
 }
 const selAtts = computed(() => sel.value ? attachments.value.filter(a => a.item_id === sel.value.item_id) : [])
-async function download(a) { try { await api.download(`/api/v1/plans/${id.value}/attachments/${a.att_id}`, a.filename) } catch (e) { ui.error(e) } }
 function onTriaged(newResults) { results.value = { ...results.value, ...newResults } }
 
 /* 结束本轮 / 用时 */
@@ -138,7 +161,7 @@ const rCls = s => ({ pass: 'pass', fail: 'fail', blocked: 'block', skipped: 'ski
   <template v-if="plan && run">
     <div class="review-head">
       <h1 style="margin:0;font-size:19px;font-weight:780">执行面板 <TgBadge :status="active ? 'running' : 'finished'" :text="active ? '进行中' : '已结束'" /></h1>
-      <div class="stats"><span>执行人 <b>{{ run.executor || auth.me }}</b></span><span>进度 <b>{{ done }} / {{ total }}</b></span><span>通过 <b class="ok">{{ counts.pass }}</b></span><span>失败 <b style="color:#db5361">{{ counts.fail }}</b></span><span>阻塞 <b>{{ counts.blocked }}</b></span><span>跳过 <b>{{ counts.skipped }}</b></span></div>
+      <div class="stats"><span>执行人 <b>{{ run.executor || auth.me }}</b></span><span>进度 <b>{{ done }} / {{ total }}</b></span><span>通过 <b class="ok">{{ counts.pass }}</b></span><span>失败 <b style="color:#db5361">{{ counts.fail }}</b></span><span>阻塞 <b>{{ counts.blocked }}</b></span><span>跳过 <b>{{ counts.skipped }}</b></span><span v-if="totalHours">预计工时 <b>{{ totalHours }}</b> h（未执行 {{ leftHours }} h）</span></div>
       <div class="right">
         <router-link class="btn" :to="{ name: 'plan-detail', params: { id, sub: 'attachments' }, query: { run: rid } }">整轮附件 ({{ attachments.length }})</router-link>
         <router-link class="btn" :class="{ disabled: !done }" :to="{ name: 'plan-detail', params: { id, sub: 'report' }, query: { run: rid } }">{{ run.report ? '查看报告' : '生成测试报告' }}</router-link>
@@ -149,15 +172,18 @@ const rCls = s => ({ pass: 'pass', fail: 'fail', blocked: 'block', skipped: 'ski
       <div class="panel list-pane">
         <div class="list-tools">
           <TgSeg v-model="filter" :items="segItems" />
-          <label class="row tiny" style="gap:4px"><input v-model="mine" type="checkbox" /> 只看分配给我 / 未分配的</label>
+          <input v-model="kw" class="field" placeholder="搜索编号 / 标题 / 模块 / 关键词" />
+          <div class="row tiny" style="gap:8px"><label class="row" style="gap:4px"><input v-model="mine" type="checkbox" /> 只看分配给我 / 未分配的</label><span class="grow" /><a v-if="canClaim && unclaimed.length" class="link" :title="`把当前筛选里未分配的 ${unclaimed.length} 条分配给自己`" @click="claim(unclaimed.map(i => i.item_id))">认领未分配 {{ unclaimed.length }}</a></div>
         </div>
         <div class="list-scroll">
           <template v-for="[mod, arr] in groups" :key="mod">
             <div class="grp"><span class="ellipsis" :title="mod">{{ mod }}</span><span>{{ arr.filter(i => results[i.item_id]).length }} / {{ arr.length }}</span></div>
             <div v-for="i in arr" :key="i.item_id" class="item exec-item" :class="{ sel: i.item_id === selId }" :data-item="i.item_id" @click="selId = i.item_id">
               <span class="r" :class="rCls(results[i.item_id]?.status)">{{ results[i.item_id] ? STATUS_LABEL[results[i.item_id].status] : '待执行' }}</span>
-              <TgPrio :p="i.priority" /><span class="ttl" :title="i.title">{{ i.title }}</span>
+              <TgPrio :p="i.priority" /><span class="ttl" :title="`${i.case_id}  ${i.title}`">{{ i.title }}</span>
+              <span v-if="i.drift?.state === 'newer'" class="dot-new" title="源用例已更新，可同步到最新内容" />
               <span v-if="i.assignee && i.assignee !== auth.me" class="tiny muted">{{ i.assignee }}</span>
+              <span v-else-if="!i.assignee" class="tiny muted">未分配</span>
             </div>
           </template>
           <TgEmpty v-if="!list.length" title="没有符合筛选的用例" />
@@ -168,9 +194,11 @@ const rCls = s => ({ pass: 'pass', fail: 'fail', blocked: 'block', skipped: 'ski
           <div class="detail-top">
             <span class="id">{{ sel.case_id }}</span><TgPrio :p="sel.priority" /><span class="tag" :title="sel.module">{{ (sel.module || '无模块').slice(0, 30) }}</span>
             <TgBadge v-if="selResult" :status="selResult.status" /><span v-else class="badge gray">待执行</span>
-            <span class="meta">快照 v{{ sel.version_no }} · 执行人 {{ sel.assignee || '未分配（执行即认领）' }}<template v-if="selResult"> · {{ selResult.by }} {{ fmtTime(selResult.at) }}<template v-if="selResult.on_behalf_of"> · 代 {{ selResult.on_behalf_of }} 执行</template> · 复测 {{ selResult.history?.length || 0 }}</template></span>
+            <span class="meta">快照 v{{ sel.version_no }} · 执行人 {{ sel.assignee || '未分配' }}<button v-if="!sel.assignee && canClaim" type="button" class="btn small claim" @click="claim([sel.item_id])">认领</button><template v-if="selResult"> · {{ selResult.by }} {{ fmtTime(selResult.at) }}<template v-if="selResult.on_behalf_of"> · 代 {{ selResult.on_behalf_of }} 执行</template> · 复测 {{ selResult.history?.length || 0 }}</template></span>
           </div>
           <div class="detail-title">{{ sel.title }}</div>
+          <div v-if="sel.drift" class="information" style="margin-bottom:10px"><span>{{ sel.drift.reason }}，这里显示的还是加入计划时的内容（快照 v{{ sel.version_no }}）。<a v-if="sel.drift.state === 'newer' && canManage" class="link" @click="syncItem(sel)">更新到最新内容</a><template v-else-if="sel.drift.state === 'newer'">需要计划负责人更新。</template></span></div>
+          <div v-if="selResult?.stale" class="attention" style="margin-bottom:10px"><TgIcon name="alert" :size="14" /> 本轮结果是按更新前的用例内容记录的，建议按最新内容复测。</div>
           <CaseSteps :snapshot="sel.snapshot" :result="selResult" :failed-step="selResult?.triage?.failed_step || 0" />
           <div v-if="selResult && (selResult.status === 'fail' || selResult.status === 'blocked')" class="attention" style="margin-top:10px">
             <TgIcon name="alert" :size="14" /><div style="flex:1"><b>{{ selResult.status === 'fail' ? '失败' : '阻塞' }}：</b><span v-if="selResult.reason" class="tag">{{ selResult.reason }}</span> {{ selResult.note || '（没填）' }}<template v-if="selResult.triage"> · AI 归因：<b>{{ selResult.triage.category }}</b>（置信度 {{ selResult.triage.confidence }}）<span v-if="selResult.triage.adopted" class="tag">已采纳</span></template></div>
@@ -184,7 +212,7 @@ const rCls = s => ({ pass: 'pass', fail: 'fail', blocked: 'block', skipped: 'ski
             <button type="button" class="btn" :disabled="submitting" @click="onBlock"><kbd>B</kbd> 阻塞</button>
             <button type="button" class="btn" :disabled="submitting" @click="onSkip"><kbd>S</kbd> 跳过</button>
             <template v-if="canAttach"><button type="button" class="btn" @click="fileInput?.click()"><TgIcon name="upload" :size="14" /> 附件</button><input ref="fileInput" type="file" multiple hidden @change="uploadFiles($event.target.files, sel.item_id)" /></template>
-            <span class="ai">{{ proxyTag ? `代 ${sel.assignee} 执行 · ` : '' }}记录后自动跳下一条 · 同轮重复执行旧记录进复测历史</span>
+            <span v-if="proxyTag" class="ai">代 {{ sel.assignee }} 执行</span>
           </div>
           <div v-if="failOpen" class="fail-form">
             <div><div class="tiny" style="font-weight:700;margin-bottom:5px">失败分类（必填）</div><select v-model="fail.reason" class="select" style="width:100%"><option v-for="r in FAIL_REASONS" :key="r">{{ r }}</option></select></div>
@@ -201,7 +229,8 @@ const rCls = s => ({ pass: 'pass', fail: 'fail', blocked: 'block', skipped: 'ski
             <div class="full row" style="justify-content:flex-end"><button type="button" class="btn small" @click="blockOpen = false">取消 <kbd>Esc</kbd></button><button type="button" class="btn small primary" :disabled="submitting" @click="confirmBlock">记录阻塞并跳下一条 <kbd>{{ $mod }}⏎</kbd></button></div>
           </div>
           <TriageBox v-if="triageOpen && selResult?.status === 'fail'" :plan-id="id" :run-id="rid" :item="sel" :result="selResult" :active="active" :can-run="canRun" @updated="onTriaged" @close="triageOpen = false" />
-          <div v-if="selAtts.length" class="mt"><div class="tiny" style="font-weight:700;margin-bottom:4px">本条附件</div><div class="row"><span v-for="a in selAtts" :key="a.att_id" class="tag link" @click="download(a)">{{ a.filename }} · {{ fmtSize(a.size) }}</span></div></div>
+          <div v-if="selAtts.length" class="mt"><div class="tiny" style="font-weight:700;margin-bottom:4px">本条附件</div><div class="row"><span v-for="a in selAtts" :key="a.att_id" class="tag link" title="点击预览" @click="preview = a">{{ a.filename }} · {{ fmtSize(a.size) }}</span></div></div>
+          <TgAttachPreview v-model="preview" :list="selAtts" :url="a => `/api/v1/plans/${id}/attachments/${a.att_id}`" />
           <div v-if="selResult?.history?.length" class="mt"><div class="tiny" style="font-weight:700;margin-bottom:4px">复测历史</div><div class="list"><div v-for="(h, i) in selResult.history" :key="i"><TgBadge :status="h.status" /> {{ h.by }} · {{ fmtTime(h.at) }}<span v-if="h.reason" class="tag" style="margin-left:4px">{{ h.reason }}</span><span v-if="h.note" class="muted"> · {{ h.note }}</span></div></div></div>
         </template>
         <TgEmpty v-else title="没有用例" hint="调整左侧筛选，或回计划加入用例。" />
@@ -220,4 +249,7 @@ const rCls = s => ({ pass: 'pass', fail: 'fail', blocked: 'block', skipped: 'ski
 .list-tools .seg { flex-wrap: wrap; }
 .grp .ellipsis { max-width: 220px; }
 .detail-top .meta { flex-basis: 100%; margin-left: 0; }
+.list-tools .field { width: 100%; height: 28px; }
+.btn.claim { height: 20px; padding: 0 8px; margin-left: 6px; font-size: 11.5px; }
+.dot-new { width: 7px; height: 7px; border-radius: 50%; background: #f0a020; flex-shrink: 0; }
 </style>
