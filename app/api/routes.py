@@ -249,6 +249,16 @@ def _record_visible(request: Request, project: str | None) -> bool:
     return project in visible
 
 
+def _density_param(value: str | None) -> str:
+    """发起任务时的颗粒度参数：没传用配置默认（task_density），传了不认识的值报 400。"""
+    from app.agents.context import DENSITIES, normalize_density
+
+    v = (value or "").strip().lower()
+    if v and v not in DENSITIES:
+        raise HTTPException(status_code=400, detail=f"颗粒度只能是 {' / '.join(DENSITIES)}（{'、'.join(DENSITIES.values())}）")
+    return v or normalize_density(get_settings().task_density, "lean")
+
+
 def _ai_ctx(request: Request, record: TaskRecord | None = None, project: str | None = None,
             requirement_id: str | None = None, purpose: str | None = None) -> None:
     """进入 AI 操作前设置调用上下文（项目 / 任务 / 需求 / 发起人），调用日志据此归属。"""
@@ -261,6 +271,10 @@ def _ai_ctx(request: Request, record: TaskRecord | None = None, project: str | N
                    requirement_id=requirement_id or ctx.get("requirement_id"),
                    by=_operator(request), purpose=purpose)
     _set_profile_context(request.app, project)
+    if record is not None:   # 任务颗粒度：这个任务后续的查漏 / 评审 / 生成 / 对话都按它发起时选的档
+        from app.agents.context import set_density
+
+        set_density(ctx.get("density"))
 
 
 def _set_profile_context(app, project: str | None) -> None:
@@ -844,7 +858,8 @@ async def list_models(request: Request) -> dict:
     """模型清单（不含密钥信息），供前端任务创建时选择（F-1-4）。"""
     registry = request.app.state.registry
     return {"default_model": registry.default_model, "models": registry.list_public(),
-            "requirement_extract_model": get_settings().requirement_extract_model or registry.default_model}
+            "requirement_extract_model": get_settings().requirement_extract_model or registry.default_model,
+            "default_density": _density_param(None)}   # 新任务默认颗粒度（发起任务对话框的初始选项）
 
 
 @router.get("/api/v1/models/config")
@@ -1317,7 +1332,9 @@ async def _run_point_quality_checks(app, task_id: str, requirement: str, model: 
             logger.info("独立查漏新增 {} 条待审核测试点", len(added))
     except Exception as e:
         logger.warning("独立查漏故障，跳过（不阻塞主链路）：{}", e)
-    if get_settings().point_combine:   # 模块级组合延伸：单条规则叠在一起的交叉场景，每模块一次调用
+    from app.agents.context import current_density
+
+    if get_settings().point_combine and current_density() != "lean":   # 模块级组合延伸：单条规则叠在一起的交叉场景，每模块一次调用；精简档不自动跑（测试点页仍可手动点）
         from app.agents.quality import run_point_combine
 
         try:
@@ -1655,9 +1672,11 @@ async def create_task(
     knowledge_space: str | None = Form(default=None),
     project: str | None = Form(default=None),
     async_mode: bool = Form(default=False),
+    density: str | None = Form(default=None),
 ) -> dict:
     settings = get_settings()
     store = request.app.state.tasks
+    density = _density_param(density)   # 颗粒度：lean 精简 / standard 标准 / detailed 详尽，没传取配置默认
     template = request.app.state.templates.get(template_id)
     if template is None:
         raise HTTPException(status_code=404, detail=f"模板不存在: {template_id}")
@@ -1693,7 +1712,8 @@ async def create_task(
         # 任务立即入库（进度 parsing），列表 / 详情随时可见；解析失败也留痕为失败任务而不是"消失"
         creator = _operator(request)
         context = {"requirement": "", "confirm_points": confirm_points, "model": model, "reviewer_model": reviewer_model,
-                   "template_id": template.template_id, "knowledge_space": knowledge_space, "project": project}
+                   "template_id": template.template_id, "knowledge_space": knowledge_space, "project": project,
+                   "density": density}
         record = _queued_record(store, task_id, sources, context, creator)
         record.progress = "parsing"
         store.save(record)
@@ -1708,7 +1728,8 @@ async def create_task(
             requirement = _merge_docs(docs)
             logger.info("任务 {} 解析完成：{} 个来源共 {} 字，进入拆解 / 生成", task_id, len(docs), len(requirement))
             try:
-                await _launch_task(request, task_id, task_dir, sources, requirement, *launch_args, async_mode=False)
+                await _launch_task(request, task_id, task_dir, sources, requirement, *launch_args, async_mode=False,
+                                   extra_context={"density": density})
             except HTTPException as e:  # 同步路径已把任务标为失败，这里只吞掉响应异常
                 logger.warning("任务 {} 后台执行失败：{}", task_id, e.detail)
 
@@ -1719,6 +1740,7 @@ async def create_task(
     requirement = _merge_docs(docs)
     return await _launch_task(
         request, task_id, task_dir, sources, requirement, *launch_args, async_mode=False,
+        extra_context={"density": density},
     )
 
 
@@ -1742,6 +1764,12 @@ async def _launch_task(
     _ai_ctx(request, project=project, requirement_id=(extra_context or {}).get("requirement_id"))
     from app.llm.calllog import set_ai_context
     set_ai_context(task_id=task_id)
+    from app.agents.context import normalize_density, set_density
+
+    # 颗粒度：新任务没指定取配置默认；续跑沿用任务当初的档（没记录的老任务按详尽，与它已生成的部分一致）
+    density = normalize_density((extra_context or {}).get("density"), None if resume else _density_param(None))
+    extra_context = {**(extra_context or {}), "density": density}
+    set_density(density)
     knowledge_space = (knowledge_space or "").strip() or project  # 16 章：检索范围 = 本项目 + 公共层
     if knowledge_space != project and knowledge_space not in ("public", "default"):
         _require_project(request, knowledge_space, "knowledge.view")  # 禁止借他项目知识空间检索
@@ -6083,7 +6111,9 @@ async def _run_extraction(app, req_id: str, model: str | None, by: str | None, a
             "checked": data.get("checked"), "verified": data.get("verified"), "unverified": data.get("unverified"),
             "dropped": data.get("dropped") or [], "gap": data.get("gap"), "crosscheck": data.get("crosscheck"),
             "ledger": (data.get("ledger") or {}).get("stats")}
-    return rstore.set_extraction(req_id, data, meta)
+    saved = rstore.set_extraction(req_id, data, meta)
+    _sync_project_terminals(app, saved, by)
+    return saved
 
 
 async def _auto_extract(app, req_id: str) -> None:
@@ -6756,6 +6786,7 @@ async def set_requirement_extraction_terminal(request: Request, req_id: str, bod
         raise HTTPException(status_code=404, detail=f"整理稿里没有章节「{section}」")
     rstore = request.app.state.requirements
     item = rstore.set_extraction_terminal(req_id, section, term, by=_operator(request))
+    _sync_project_terminals(request.app, item, _operator(request))
     request.state.audit_detail = f"章节「{section}」→ {term}"
     return _req_view(request, item)
 
@@ -6786,6 +6817,7 @@ async def detect_requirement_extraction_terminals(request: Request, req_id: str,
             req_id, tc["terminals"], tc["reasons"], tc.get("notes") or {}, by=_operator(request))
     except RequirementError as e:
         raise HTTPException(status_code=409, detail=str(e))
+    _sync_project_terminals(request.app, item, _operator(request))
     view = _extraction_view(item) or {}
     ends = [t["label"] for t in (view.get("terminal_summary") or {}).get("terminals") or []]
     request.state.audit_detail = f"重新识别端：{' / '.join(ends) or '无'}（{len(tc['terminals'])} 个章节由模型判定）"
@@ -7497,6 +7529,7 @@ class DesignBody(BaseModel):
     confirm_points: bool = True   # 默认走拆解确认（测试点评审后再生成用例）
     async_mode: bool = True
     ignore_warnings: bool = False  # 附件内容疑似非需求文本时，人工确认后仍继续
+    density: str | None = None     # 颗粒度：lean 精简 / standard 标准 / detailed 详尽，没传取配置默认
 
 
 class MultiDesignBody(DesignBody):
@@ -7557,7 +7590,8 @@ async def _design_from_requirements(request: Request, items: list[dict], body: D
             terms[f"{it['title']}-{sec}" if len(items) > 1 else sec] = t
     extra = {"requirement_id": ids[0], "requirement_title": " + ".join(titles) if len(items) > 1 else titles[0],
              "requirement_ids": ids, "requirement_titles": titles,
-             "module_id": same("module_id"), "version_id": same("version_id"), "terminals": terms}
+             "module_id": same("module_id"), "version_id": same("version_id"), "terminals": terms,
+             "density": _density_param(body.density)}
     if len(items) == 1:
         brief = design_brief(items[0])
     else:
@@ -8141,6 +8175,7 @@ class ModuleBody(BaseModel):
     name: str
     parent_id: str | None = None
     description: str = ""
+    kind: str | None = None   # "terminal" = 新建的是端（只能在第一层）
 
 
 class ModuleUpdateBody(BaseModel):
@@ -8191,11 +8226,97 @@ async def create_module(request: Request, name: str, body: ModuleBody) -> dict:
     try:
         m = request.app.state.modules.create(
             name, body.name, parent_id=body.parent_id, description=body.description,
-            created_by=_operator(request),
+            created_by=_operator(request), kind="terminal" if body.kind == "terminal" else None,
         )
     except ProjectError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {**m, "path": request.app.state.modules.path(m["module_id"])}
+
+
+def _sync_project_terminals(app, item: dict | None, by: str | None = None) -> None:
+    """需求里识别到（或人工归到）的端并入所属项目的端清单：清单里没有的自动建一个端。故障只记日志，不影响需求流程。"""
+    from app.terminals import extraction_section_terminals
+
+    try:
+        if not item or not item.get("project"):
+            return
+        keys = list(dict.fromkeys(extraction_section_terminals(item.get("extraction")).values()))
+        added = app.state.modules.ensure_terminals(item["project"], keys, created_by=by, source="extracted")
+        if added:
+            logger.info("需求 {} 识别到的端并入项目「{}」的端清单：{}", item.get("req_id"), item["project"], [m["name"] for m in added])
+    except Exception as e:
+        logger.warning("识别到的端并入项目端清单失败（不影响需求）：{}", e)
+
+
+def _project_terminals(request: Request, name: str) -> dict:
+    """项目的端清单：端节点（各自下面的模块数）、第一层里还没归端的模块、需求里识别到但清单里没有的端。"""
+    from app.terminals import COMMON, E2E, OTHER, extraction_section_terminals, label_of
+
+    mstore = request.app.state.modules
+    ends = mstore.terminals(name)
+    keys = {t.get("terminal_key") for t in ends}
+    seen: dict[str, dict] = {}
+    for q in request.app.state.requirements.list():
+        if q.get("project") != name or q.get("deleted_at"):
+            continue
+        for key in set(extraction_section_terminals(q.get("extraction")).values()):
+            if key in (COMMON, E2E, OTHER, "pc_h5"):
+                continue
+            e = seen.setdefault(key, {"key": key, "label": label_of(key), "requirements": 0})
+            e["requirements"] += 1
+    return {
+        "project": name,
+        "terminals": [{"module_id": t["module_id"], "name": t["name"], "key": t.get("terminal_key") or t["name"],
+                       "description": t.get("description", ""), "source": t.get("source") or "manual",
+                       "modules": len(mstore.descendants(t["module_id"])) - sum(
+                           1 for d in mstore.descendants(t["module_id"]) if (mstore.get(d) or {}).get("deleted_at")),
+                       "requirements": (seen.get(t.get("terminal_key")) or {}).get("requirements", 0)} for t in ends],
+        "unassigned": [{"module_id": m["module_id"], "name": m["name"]} for m in mstore.list(name)
+                       if not m["parent_id"] and m.get("kind") != "terminal"],
+        "suggestions": [e for k, e in seen.items() if k not in keys],
+    }
+
+
+@router.get("/api/v1/projects/{name}/terminals")
+async def list_project_terminals(request: Request, name: str) -> dict:
+    """项目有哪些端（产品线 › 项目 › 端 › 模块）。"""
+    _require_project(request, name, "version.view")
+    return _project_terminals(request, name)
+
+
+class TerminalAdoptBody(BaseModel):
+    module_ids: list[str] = []   # 把这些第一层模块设为端
+    all_roots: bool = False      # 把第一层里还没归端的模块全部设为端
+    keys: list[str] = []         # 把需求里识别到的这些端加进清单
+    unset_ids: list[str] = []    # 取消这些端（变回普通的第一层模块，子模块不动）
+
+
+@router.post("/api/v1/projects/{name}/terminals/adopt")
+async def adopt_project_terminals(request: Request, name: str, body: TerminalAdoptBody) -> dict:
+    """批量维护项目的端：第一层模块设为端 / 取消、把需求里识别到的端加进清单。新建端用 POST .../modules（kind=terminal）。"""
+    from app.projects import ProjectError
+
+    _require_project(request, name, "version.manage")
+    mstore = request.app.state.modules
+    operator = _operator(request)
+    ids = list(dict.fromkeys(body.module_ids))
+    if body.all_roots:
+        ids += [m["module_id"] for m in mstore.list(name) if not m["parent_id"] and m.get("kind") != "terminal" and m["module_id"] not in ids]
+    changed = 0
+    try:
+        for mid in ids:
+            _module_of(request, name, mid, "version.manage")
+            mstore.set_kind(mid, True, operator)
+            changed += 1
+        for mid in dict.fromkeys(body.unset_ids):
+            _module_of(request, name, mid, "version.manage")
+            mstore.set_kind(mid, False, operator)
+            changed += 1
+    except ProjectError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    added = mstore.ensure_terminals(name, body.keys, created_by=operator, source="extracted")
+    request.state.audit_detail = f"设为端 {len(ids)} 个，取消 {len(set(body.unset_ids))} 个，从需求加入 {len(added)} 个"
+    return {**_project_terminals(request, name), "changed": changed + len(added), "tree": mstore.tree(name)}
 
 
 def _module_of(request: Request, name: str, module_id: str, action: str, allow_deleted: bool = False) -> dict:
@@ -9255,7 +9376,7 @@ async def retry_task(request: Request, task_id: str) -> dict:
     # 情形 C：直接生成流程失败 → 复用检查点（已拆解 / 已生成模块）重新启动
     extra = {k: ctx[k] for k in ("requirement_id", "requirement_title", "requirement_ids", "requirement_titles",
                                  "deleted_requirement_ids", "requirement_deleted", "module_id", "version_id",
-                                 "retried_at", "retry_count") if k in ctx}
+                                 "retried_at", "retry_count", "density") if k in ctx}
     resp = await _launch_task(
         request, task_id, task_dir, record.sources or ["text"], ctx["requirement"], template,
         ctx.get("model"), ctx.get("reviewer_model"), ctx.get("knowledge_space"), ctx.get("project"),

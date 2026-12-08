@@ -1778,3 +1778,65 @@ async def test_任务列表带待审数_审核页任务选择用(client):
     await client.post(f"/api/v1/tasks/{task_id}/review", json={"items": [{"case_id": added["case_id"], "action": "submit"}]})
     row = next(t for t in (await client.get("/api/v1/tasks")).json()["tasks"] if t["task_id"] == task_id)
     assert row["case_pending"] == 2
+
+
+async def test_任务颗粒度_精简合写标准合并详尽不变(client, monkeypatch):
+    """发起任务选颗粒度：精简给拆解 / 查漏拼「相关规则合写」、给生成拼「合并 + 只留核心」；标准只给生成拼「合并」；
+    详尽不拼；没记录颗粒度的老任务按详尽；后续对这个任务的 AI 操作沿用它的档；精简档不自动跑组合延伸。"""
+    from app.config import get_settings
+    from tests.stubs import ANALYST_REPLY
+
+    def systems():
+        return [c["messages"][0]["content"] for c in app.state.llm.calls]
+
+    async def create(**data):
+        app.state.llm = StubLLM([ANALYST_REPLY, generator_reply(make_case()), review_reply(True)])
+        resp = await client.post("/api/v1/tasks", data={"text": "登录需求", **data})
+        assert resp.status_code == 200, resp.text
+        return resp.json()["task_id"]
+
+    lean = await create(density="lean")
+    analyst, generator, reviewer = systems()[:3]
+    assert "本任务颗粒度：精简" in analyst and "不许合写" in analyst and "合成一条" in analyst
+    assert "本任务用例颗粒度：合并" in generator and "只保留核心用例" in generator
+    assert "本任务用例颗粒度：合并" in reviewer and "只保留核心用例" in reviewer   # 评审也按精简口径：遗漏只并入、不新增
+    assert (await client.get(f"/api/v1/tasks/{lean}")).json()["context"]["density"] == "lean"
+
+    standard = await create(density="standard")
+    analyst, generator = systems()[:2]
+    assert "本任务颗粒度：精简" not in analyst and "本任务用例颗粒度：合并" in generator and "只保留核心用例" not in generator
+
+    detailed = await create()   # 测试环境配置默认 detailed
+    assert all("本任务" not in s for s in systems())
+    assert (await client.get(f"/api/v1/tasks/{detailed}")).json()["context"]["density"] == "detailed"
+    assert (await client.post("/api/v1/tasks", data={"text": "登录需求", "density": "tiny"})).status_code == 400
+
+    # 配置默认精简：不传就是精简
+    monkeypatch.setattr(get_settings(), "task_density", "lean")
+    assert (await client.get(f"/api/v1/tasks/{await create()}")).json()["context"]["density"] == "lean"
+    assert "本任务颗粒度：精简" in systems()[0]
+
+    # 后续操作沿用任务的档：精简任务的用例对话带合并块，详尽任务不带；老任务（没记录）按详尽
+    for tid, expect in ((lean, True), (detailed, False)):
+        app.state.llm = StubLLM([json.dumps({"reply": "好的", "operations": []}, ensure_ascii=False)])
+        assert (await client.post(f"/api/v1/tasks/{tid}/cases/chat", json={"message": "看看"})).status_code == 200
+        assert ("本任务用例颗粒度：合并" in systems()[0]) is expect
+    record = app.state.tasks.get(lean)
+    record.context = {k: v for k, v in record.context.items() if k != "density"}
+    app.state.llm = StubLLM([json.dumps({"reply": "好的", "operations": []}, ensure_ascii=False)])
+    await client.post(f"/api/v1/tasks/{lean}/cases/chat", json={"message": "看看"})
+    assert "本任务" not in systems()[0]
+
+
+async def test_精简档不自动跑组合延伸(client, monkeypatch):
+    from app.config import get_settings
+    from tests.stubs import ANALYST_REPLY
+
+    monkeypatch.setattr(get_settings(), "point_combine", True)
+    gap = json.dumps({"coverage": [], "additions": []}, ensure_ascii=False)
+    app.state.llm = StubLLM([ANALYST_REPLY, gap, json.dumps({"pairs": []})])
+    resp = await client.post("/api/v1/tasks", data={"text": "登录需求", "confirm_points": "true", "density": "lean"})
+    assert resp.status_code == 200, resp.text
+    task = (await client.get(f"/api/v1/tasks/{resp.json()['task_id']}")).json()
+    assert task["status"] == "awaiting_confirmation" and not task.get("point_combine")
+    assert all("组合" not in c["messages"][0]["content"][:60] for c in app.state.llm.calls)
