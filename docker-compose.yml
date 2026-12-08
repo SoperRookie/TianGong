@@ -1,9 +1,32 @@
-# 天工 Docker 部署：mysql + app + nginx
+#   天工 Docker 部署：mysql + app + nginx
 # 使用：cp .env.example .env 并填写；docker compose up -d --build
 # 说明见 docs/部署文档.md
+#
+# 落在宿主机上的数据与日志（都在本目录下，备份 / 迁移直接拷目录）：
+#   mysql/data/   MySQL 数据文件（可用 .env 的 MYSQL_DATA_DIR 改到别的盘）
+#   outputs/      上传原件、导出文件、执行附件
+#   data/         向量库
+#   config/       models.yaml
+#   logs/         应用日志 tiangong_<日期>.log；logs/mysql/ 错误日志与慢查询；logs/nginx/ 访问与错误日志
 name: tiangong
 
+# 容器 stdout 日志上限：单文件 50MB，最多 3 个，防止占满磁盘
+x-logging: &default-logging
+  driver: json-file
+  options: { max-size: "50m", max-file: "3" }
+
 services:
+  # 一次性：把 logs/mysql 交给容器里的 mysql 用户（宿主机新建的目录属主是 root，mysqld 写不进去会起不来）
+  mysql-init:
+    image: mysql:8.0
+    container_name: tiangong-mysql-init
+    restart: "no"
+    user: root
+    entrypoint: ["sh", "-c", "mkdir -p /var/log/mysql && chown -R mysql:mysql /var/log/mysql"]
+    volumes:
+      - ./logs/mysql:/var/log/mysql
+    network_mode: none
+
   mysql:
     image: mysql:8.0
     container_name: tiangong-mysql
@@ -12,6 +35,13 @@ services:
       - --character-set-server=utf8mb4
       - --collation-server=utf8mb4_unicode_ci
       - --default-authentication-plugin=mysql_native_password
+      - --log-error=/var/log/mysql/error.log          # 错误日志落宿主机 logs/mysql/
+      - --slow-query-log=1
+      - --slow-query-log-file=/var/log/mysql/slow.log
+      - --long-query-time=2
+    depends_on:
+      mysql-init:
+        condition: service_completed_successfully
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请在 .env 设置 MYSQL_ROOT_PASSWORD}
       MYSQL_DATABASE: tiangong
@@ -19,7 +49,12 @@ services:
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:?请在 .env 设置 MYSQL_PASSWORD}
       TZ: ${TZ:-Asia/Shanghai}
     volumes:
-      - mysql-data:/var/lib/mysql
+      # 数据文件落宿主机目录，默认 ./mysql/data。v2.5.0 之前用的是 Docker 命名卷 mysql-data：
+      # 老部署升级前先看 docs/部署文档.md「MySQL 数据从命名卷迁到本地目录」，否则会连到一个空库；
+      # 想继续用命名卷，在 .env 写 MYSQL_DATA_DIR=mysql-data
+      - ${MYSQL_DATA_DIR:-./mysql/data}:/var/lib/mysql
+      - ./logs/mysql:/var/log/mysql
+    logging: *default-logging
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p${MYSQL_ROOT_PASSWORD}"]
       interval: 10s
@@ -45,13 +80,11 @@ services:
       # nginx 容器固定 IP（见 networks），只有它转发的 X-Forwarded-For 才被采信
       TIANGONG_TRUSTED_PROXIES: 172.28.0.10
       TZ: ${TZ:-Asia/Shanghai}
-    logging:                            # 容器 stdout 日志上限：单文件 50MB，最多 3 个，防止占满磁盘
-      driver: json-file
-      options: { max-size: "50m", max-file: "3" }
+    logging: *default-logging
     volumes:
       - ./outputs:/app/outputs          # 上传原件、导出文件、执行附件、实例锁
       - ./data:/app/data                # 本地向量库 data/knowledge（嵌入式 Qdrant）
-      - ./logs:/app/logs
+      - ./logs:/app/logs                # 应用日志 tiangong_<日期>.log：按日 + 按大小轮转、gzip、默认保留 7 天
       - ./config:/app/config           # models.yaml：页面「模型配置」保存会原子替换文件，须挂目录而非单文件，改完即热重载
     # Ollama 跑在宿主机时，models.yaml 里的地址写 http://host.docker.internal:11434/v1
     extra_hosts:
@@ -74,13 +107,15 @@ services:
       # - "443:443"
     volumes:
       - ./docker/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./logs/nginx:/var/log/nginx     # access.log / error.log 落宿主机；不会自动轮转，见 docs/部署文档.md 的 logrotate 配置
       # - ./docker/certs:/etc/nginx/certs:ro
+    logging: *default-logging
     networks:
       tiangong:
         ipv4_address: 172.28.0.10
 
 volumes:
-  mysql-data:
+  mysql-data:   # 只在 MYSQL_DATA_DIR=mysql-data（沿用旧的命名卷）时才会用到
 
 networks:
   tiangong:
