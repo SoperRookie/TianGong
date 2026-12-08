@@ -39,6 +39,7 @@ services:
       - --slow-query-log=1
       - --slow-query-log-file=/var/log/mysql/slow.log
       - --long-query-time=2
+      - --log-timestamps=SYSTEM                       # 日志时间用容器时区（TZ），与应用日志一致
     depends_on:
       mysql-init:
         condition: service_completed_successfully
@@ -101,6 +102,8 @@ services:
     restart: unless-stopped
     depends_on:
       - app
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}          # 访问日志的时间用本地时区
     ports:
       - "${HTTP_PORT:-80}:80"
       # 启用 HTTPS 时打开，并在 docker/nginx.conf 增加 443 server 块
