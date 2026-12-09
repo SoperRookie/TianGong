@@ -53,7 +53,10 @@ svg{vertical-align:middle;flex-shrink:0}
 .scoped-sidebar{width:218px;flex-shrink:0;background:var(--side);border-right:1px solid var(--side-line);display:flex;flex-direction:column}
 .side-topline{padding:13px 14px 11px;border-bottom:1px solid #e8ebf0;display:flex;align-items:center;justify-content:space-between;gap:6px;color:#3b526c;font-size:12px;font-weight:740}
 .side-topline .badge{font-size:10px}
-.side-hint{padding:8px 14px 2px;font-size:11px;color:#818b99;display:flex;justify-content:space-between;align-items:center;white-space:nowrap}
+.side-hint{padding:2px 14px 2px;font-size:11px;color:#818b99;display:flex;justify-content:space-between;align-items:center;gap:8px;white-space:nowrap;min-width:0}
+.side-hint-name{display:block;padding-top:8px;color:#5b6675;font-weight:650;overflow:hidden;text-overflow:ellipsis}
+.side-hint-text{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.side-hint a{flex:none}
 .side-hint a{color:#1a73d9;font-weight:700}
 .module-choice{background:transparent;color:#48607e;width:100%;display:flex;align-items:center;gap:7px;text-align:left;border:0;padding:0 14px;height:36px;font-size:12.5px;border-radius:0}
 .module-choice:hover{background:#e9f0fa;color:#1c4e98}
@@ -298,6 +301,13 @@ textarea.field{height:auto;min-height:64px;padding:8px 10px;resize:vertical;widt
 .search-box{width:94%;width:min(720px,94%);max-width:720px;align-self:flex-start;background:#fff;border-radius:6px;box-shadow:0 24px 70px #0d203c55;overflow:hidden}
 .search-box input{width:100%;height:48px;border:0;border-bottom:1px solid #e1e6ed;padding:0 18px;font-size:15px;outline:none}
 .search-box .grp{position:static}
+/* 审核列表分组标题：文档模块名 + 归属的项目模块（点击调整） */
+.wb-grp-l{display:flex;align-items:center;gap:8px;min-width:0;flex:1;margin-right:8px}
+.wb-grp-l>span:first-child{flex:0 1 auto;min-width:40px}
+.wb-link{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:400;color:#5b7bb0;cursor:pointer}
+.wb-link:hover{text-decoration:underline}
+.wb-link.loose{color:#a8741a}
+.wb-link.none{color:#c0562b}
 .search-box .hit{padding:8px 18px;font-size:12.5px;cursor:pointer;display:flex;gap:10px}.search-box .hit:hover{background:#f4f7fc}
 .wide .content{max-width:none}
 .tag.ai{color:#8261d3;border-color:#e3d9fb;background:#f7f3ff}.tag.manual{color:#179b75;border-color:#bbe9db;background:#f1fbf7}

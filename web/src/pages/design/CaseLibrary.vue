@@ -12,7 +12,6 @@ import { EXEC_STATUSES } from '@/utils/consts'
 import { orderTerminalKeys, terminalLabel } from '@/utils/terminals'
 import { PageHeading, TgPanel, TgTable, TgBadge, TgPrio, TgSeg, TgTabs, TgPager, TgDialog, TgField, TgDropdown, TgIcon } from '@/components/ui'
 import LibCaseDrawer from './components/LibCaseDrawer.vue'
-import { moduleCounts, moduleMatch } from './components/taskUtils'
 const route = useRoute(), router = useRouter(), scope = useScopeStore(), auth = useAuthStore(), ui = useUiStore()
 const q = route.query
 const priority = ref(q.priority || ''), execStatus = ref(q.exec_status || ''), creator = ref(q.created_by || ''), kw = ref(q.kw || ''), kwInput = ref(q.kw || '')
@@ -22,20 +21,13 @@ const selected = ref(new Set())
 const drawer = ref({ open: false, row: null })
 const planDlg = ref({ open: false, plan: '', plans: [], busy: false })
 
-// 模块树节点名（如「活动入口」）与用例模块名（如「H5 活动页-活动入口」）口径不同：能唯一对上就传后端，否则取回后在本页过滤
-const knownModules = ref([])
-const backendModule = computed(() => {
-  const sel = scope.module; if (!sel) return ''
-  if (knownModules.value.includes(sel)) return sel
-  const c = knownModules.value.filter(m => moduleMatch(m, sel))
-  return c.length === 1 ? c[0] : ''
-})
-const { data, loading, error, reload } = useLoad(() => api.get('/api/v1/cases', { ...scope.query, module: backendModule.value, priority: priority.value, exec_status: execStatus.value, created_by: creator.value, keyword: kw.value, page: page.value, page_size: size.value }),
-  { deps: [() => scope.project, () => scope.line, () => scope.module, priority, execStatus, creator, kw, page, size] })
-watch([priority, execStatus, creator, kw, () => scope.module, () => scope.project], () => { page.value = 1 })
+// 模块筛选按用例归属的项目模块（后端把用例上的文档模块名对到模块树，见 app/module_links.py）：选上级模块连下级一起算，none = 未归属
+const { data, loading, error, reload } = useLoad(() => api.get('/api/v1/cases', { ...scope.query, module_id: scope.moduleId || undefined, priority: priority.value, exec_status: execStatus.value, created_by: creator.value, keyword: kw.value, page: page.value, page_size: size.value }),
+  { deps: [() => scope.project, () => scope.line, () => scope.moduleId, priority, execStatus, creator, kw, page, size] })
+watch([priority, execStatus, creator, kw, () => scope.moduleId, () => scope.project], () => { page.value = 1 })
 watch([priority, execStatus, creator, kw, page, size, terminal], () => router.replace({ query: { priority: priority.value || undefined, exec_status: execStatus.value || undefined, created_by: creator.value || undefined, kw: kw.value || undefined, page: page.value > 1 ? page.value : undefined, page_size: size.value !== 20 ? size.value : undefined, terminal: terminal.value || undefined } }))
-watch(data, d => { if (d) selected.value = new Set(); if (d?.modules) knownModules.value = d.modules; scope.moduleCounts = d?.module_counts ? moduleCounts(Object.entries(d.module_counts).flatMap(([m, n]) => Array(n).fill(m)), scope.flatModules) : null })
-onBeforeUnmount(() => { scope.moduleCounts = null })
+watch(data, d => { if (d) selected.value = new Set(); scope.moduleIdCounts = d?.module_id_counts || null })
+onBeforeUnmount(() => { scope.moduleIdCounts = null; if (scope.moduleId === 'none') scope.setModule('') })
 
 // 端：用例行没有端字段，按所属任务的 case_terminals 补（按任务缓存）
 const termCache = ref({})
@@ -48,8 +40,7 @@ const termOf = r => (termCache.value[r.task_id] || {})[r.uid] || ''
 const rows = computed(() => {
   const list = data.value?.cases || []
   const t = terminal.value || scope.terminal
-  const sel = scope.module && !backendModule.value ? scope.module : ''
-  return list.filter(r => (!t || termOf(r) === t) && (!sel || moduleMatch(r.module, sel)))
+  return list.filter(r => !t || termOf(r) === t)
 })
 const termTabs = computed(() => {
   const list = data.value?.cases || []
@@ -120,7 +111,7 @@ function exportMenu() { return [{ label: '按任务导出 xlsx / csv / xmind', h
     <TgTable :cols="cols" :rows="rows" row-key="uid" :loading="loading" clickable selectable v-model:selected="selected" :active-key="drawer.open ? drawer.row?.uid : null" :empty="data?.total ? '当前端没有用例' : (priority || execStatus || creator || kw || scope.module ? '没有符合筛选条件的正式用例' : '没有正式用例（用例须在任务的用例审核页通过后才会进入用例库）')" @row-click="openRow">
       <template #cell-case_id="{ row }"><span class="mono">{{ row.case_id }}</span></template>
       <template #cell-title="{ row }"><span style="font-weight:600">{{ row.title }}</span><span v-if="row.keywords" class="tag" style="margin-left:6px">{{ row.keywords }}</span></template>
-      <template #cell-module="{ row }"><span class="small">{{ row.module }}</span></template>
+      <template #cell-module="{ row }"><div class="small">{{ row.module }}</div><div v-if="row.module_path" class="tiny muted" :title="`归属的项目模块：${row.module_path}`">→ {{ row.module_path }}</div><div v-else-if="scope.flatModules.length" class="tiny" style="color:#c0562b" title="模块名没对上项目模块树；到这条用例所在任务的用例审核页，点分组标题上的归属可以指定">未归属</div></template>
       <template #cell-priority="{ row }"><TgPrio :p="row.priority" /></template>
       <template #cell-project="{ row }"><span class="tag">{{ row.project }}</span></template>
       <template #cell-terminal="{ row }"><span v-if="termOf(row)" class="tag">{{ terminalLabel(termOf(row)) }}</span><span v-else class="muted">—</span></template>
