@@ -25,6 +25,8 @@ import PointBlindSpots from './components/PointBlindSpots.vue'
 import PointCompare from './components/PointCompare.vue'
 import PointConfirmDialog from './components/PointConfirmDialog.vue'
 import { useReviewSession, nextPendingId, sourceText, DIMENSIONS, pointTerminal } from './components/WbSession'
+import WbModuleLinkDialog from './components/WbModuleLinkDialog.vue'
+import { useModuleLinks, looseMatch, MATCH_TEXT } from './components/moduleLinks'
 
 const route = useRoute(), router = useRouter(), scope = useScopeStore(), auth = useAuthStore(), ui = useUiStore(), badge = useBadgeStore()
 const tid = computed(() => route.params.tid || '')
@@ -62,7 +64,10 @@ const page = computed({ get: () => Math.max(1, +route.query.page || 1), set: v =
 const q = ref(''), dim = ref('')
 
 /* ---------- 列表筛选 ---------- */
-const inScope = computed(() => points.value.filter(p => (!scope.module || (p.module || '').includes(scope.module)) && (!terminal.value || pointTerminal(p) === terminal.value)))
+/* 模块筛选：按文档模块归属的项目模块比（选上级模块连下级一起算；「未归属」= 没对上模块树的） */
+const { linkOf, inModule, writeCounts } = useModuleLinks(task, scope)
+const linkDlg = ref({ open: false, module: '' })
+const inScope = computed(() => points.value.filter(p => inModule(p.module) && (!terminal.value || pointTerminal(p) === terminal.value)))
 const stat = computed(() => ({ total: inScope.value.length, pending: inScope.value.filter(p => p.status === 'pending').length, approved: inScope.value.filter(p => p.status === 'approved').length, rejected: inScope.value.filter(p => p.status === 'rejected').length, ai: inScope.value.filter(p => p.ai_review).length }))
 const shown = computed(() => {
   const kw = q.value.trim().toLowerCase()
@@ -71,7 +76,7 @@ const shown = computed(() => {
 })
 /* 左列表分页：按筛选结果切片再按模块分组；选中项变化时翻到它所在页，翻页时选中新页第一条；搜索 / 维度 / 模块筛选变化回第 1 页 */
 const { size: pageSize, total: pageTotal, cur: curPage, rows: pagePoints, pageOf } = usePager(shown, { page })
-watch([q, dim, () => scope.module], () => { if (page.value !== 1) page.value = 1 })
+watch([q, dim, () => scope.moduleId], () => { if (page.value !== 1) page.value = 1 })
 const groups = computed(() => groupRows(pagePoints.value, p => p.module))
 /* 脑图视图：需求 → 模块 → 测试点（编号 / 维度 / 状态）→ 需求来源；画的是当前筛选的全部（不分页），点节点在右侧审核 */
 const view = computed({ get: () => (route.query.view === 'mind' ? 'mind' : 'list'), set: v => setQ({ view: v === 'mind' ? 'mind' : '' }) })
@@ -97,11 +102,8 @@ watch([pagePoints, loading], () => {
 })
 function goPage(p) { setQ({ page: p > 1 ? String(p) : '', sel: '' }) }
 // 模块树计数（离开置 null）
-watch([points, () => scope.flatModules], () => {
-  if (!task.value) return
-  const counts = {}; scope.flatModules.forEach(n => { counts[n.name] = points.value.filter(p => (p.module || '').includes(n.name)).length }); scope.moduleCounts = counts
-}, { immediate: true })
-onBeforeUnmount(() => { scope.moduleCounts = null; stopEditing() })
+watch([points, () => task.value?.module_links], () => { if (task.value) writeCounts(points.value) }, { immediate: true })
+onBeforeUnmount(() => { stopEditing() })
 /* PC 与 H5 大体相同：相同的只出一份「PC/H5 通用」，各端特有的在各自的端里 */
 const sharedInfo = computed(() => { const s = task.value?.analysis?.shared_terminals; return s && (s.merged || s.pc_only || s.h5_only) ? s : null })
 const terminalTabs = computed(() => [{ key: '', label: '全部端', count: points.value.length }, ...(task.value?.point_terminals || []).map(t => ({ key: t.key, label: t.label, count: t.pending ? `${t.pending}/${t.total}` : t.total }))])
@@ -249,7 +251,7 @@ async function tool(label, fn, after) {
 const post = (path, body) => api.post(`/api/v1/tasks/${tid.value}${path}`, body ?? {})
 const gapCheck = () => tool('查漏补缺', () => post('/points/gap-check'), r => `查漏完成：新增 ${r.added.length} 条待审核测试点（存量不变）`)
 const extend = () => tool('经验延伸', () => post('/points/extend'), r => `新增 ${r.added.length} 条（标「经验延伸」并带依据），${r.skipped.length} 条重复或没依据已跳过`)
-const combine = () => tool(scope.module ? '组合延伸（本模块）' : '组合延伸', () => post('/points/combine', scope.module ? { modules: modules.value.filter(m => m.includes(scope.module)) } : {}), r => `组合延伸：${r.modules} 个模块，新增 ${r.added.length} 条，跳过 ${r.skipped.length}${r.failed ? `，${r.failed} 个模块失败` : ''}`)
+const combine = () => tool(scope.module ? '组合延伸（本模块）' : '组合延伸', () => post('/points/combine', scope.module ? { modules: modules.value.filter(m => inModule(m)) } : {}), r => `组合延伸：${r.modules} 个模块，新增 ${r.added.length} 条，跳过 ${r.skipped.length}${r.failed ? `，${r.failed} 个模块失败` : ''}`)
 const aiReview = () => tool('AI 评审', () => post('/points/ai-review'), r => { if (r.marked) filter.value = 'ai_review'; return `AI 评审：${r.reviewed} 条送评，${r.marked} 条标出意见${r.failed ? `，${r.failed} 批失败` : ''}` })
 const dupCheck = () => tool('重复检查', () => post('/points/dup-check'), r => { const n = (r.dup_pairs || []).filter(x => x.status === 'open').length; if (n) tab.value = 'dup'; return `重复检查：${n} 组待处置` })
 const fixPoints = () => tool('AI 修改驳回项', () => post('/points/fix'), r => { if (r.pending_fix) tab.value = 'fix'; return r.pending_fix ? `AI 产出 ${r.pending_fix.proposals.length} 条修改提案，请逐项确认` : (r.message || '无提案') })
@@ -364,7 +366,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
         <template v-else>
         <div class="list-scroll">
           <template v-for="([m, list]) in groups" :key="m">
-            <div class="grp"><span :title="m" class="pw-grp" @click="toggleModule(m)">{{ m }}</span><span>{{ list.length }}</span></div>
+            <div class="grp"><span class="wb-grp-l"><span :title="m" class="pw-grp" @click="toggleModule(m)">{{ m }}</span><span class="wb-link" :class="{ none: !linkOf(m).module_id, loose: looseMatch(linkOf(m)) }" :title="`归属的项目模块：${linkOf(m).path || '未归属'}（${MATCH_TEXT[linkOf(m).match]}）${canEdit ? '，点击调整' : ''}`" @click.stop="canEdit && (linkDlg = { open: true, module: m })">→ {{ linkOf(m).path || '未归属' }}<template v-if="looseMatch(linkOf(m))"> ?</template></span></span><span>{{ list.length }}</span></div>
             <div v-for="p in list" :key="p.tp_id" :data-tp="p.tp_id" class="item" :class="{ ok: p.status === 'approved', rej: p.status === 'rejected', sel: p.tp_id === sel }" @click="select(p.tp_id)">
               <input type="checkbox" :checked="checked.has(p.tp_id)" @click.stop @change="toggleCheck(p.tp_id)" />
               <span class="st"></span><span class="id">{{ p.tp_id }}</span><span class="ttl" :title="p.point">{{ p.point }}</span>
@@ -410,6 +412,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
     </WbShell>
 
     <PointConfirmDialog v-model="confirmOpen" :task="task" :busy="busy" @confirm="confirmGenerate" />
+    <WbModuleLinkDialog v-model="linkDlg.open" :task-id="tid" :project="project" :module="linkDlg.module" :link="linkOf(linkDlg.module)" :count="points.filter(p => p.module === linkDlg.module).length" unit="条测试点" @saved="reload(true)" />
     <TgDialog v-model="aiAddOpen" title="AI 补充测试点" ok="让 AI 补充" :ok-disabled="!aiInstruction.trim()" @ok="aiAdd">
       <TgField label="补充要求" hint="AI 只生成满足要求的新增测试点，不改已有；与已有点高度相似的会跳过" required><textarea v-model="aiInstruction" class="field" rows="3" placeholder="如：补充网络切换与弱网场景" /></TgField>
     </TgDialog>
@@ -429,7 +432,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
 .wb-all label { gap: 5px; cursor: pointer; }
 .wb-all .link { cursor: pointer; }
 .pw-search { flex: 1; min-width: 120px; }
-.pw-grp { cursor: pointer; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pw-grp { cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pw-bt { height: 28px; background: #2f4468; color: #fff; border-color: #3f5884; }
 .list-tools .seg { flex-wrap: wrap; }
 </style>
