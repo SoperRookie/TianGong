@@ -301,6 +301,13 @@ textarea.field{height:auto;min-height:64px;padding:8px 10px;resize:vertical;widt
 .search-box{width:94%;width:min(720px,94%);max-width:720px;align-self:flex-start;background:#fff;border-radius:6px;box-shadow:0 24px 70px #0d203c55;overflow:hidden}
 .search-box input{width:100%;height:48px;border:0;border-bottom:1px solid #e1e6ed;padding:0 18px;font-size:15px;outline:none}
 .search-box .grp{position:static}
+/* 审核列表分组标题：文档模块名 + 归属的项目模块（点击调整） */
+.wb-grp-l{display:flex;align-items:center;gap:8px;min-width:0;flex:1;margin-right:8px}
+.wb-grp-l>span:first-child{flex:0 1 auto;min-width:40px}
+.wb-link{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:400;color:#5b7bb0;cursor:pointer}
+.wb-link:hover{text-decoration:underline}
+.wb-link.loose{color:#a8741a}
+.wb-link.none{color:#c0562b}
 .search-box .hit{padding:8px 18px;font-size:12.5px;cursor:pointer;display:flex;gap:10px}.search-box .hit:hover{background:#f4f7fc}
 .wide .content{max-width:none}
 .tag.ai{color:#8261d3;border-color:#e3d9fb;background:#f7f3ff}.tag.manual{color:#179b75;border-color:#bbe9db;background:#f1fbf7}

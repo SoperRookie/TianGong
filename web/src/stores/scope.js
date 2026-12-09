@@ -12,8 +12,10 @@ export const useScopeStore = defineStore('scope', {
     modules: { tree: [], deleted: [], max_depth: 5 },
     modulesFor: '',
     module: '',              // 模块筛选（模块名；'' = 全部）
+    moduleId: '',            // 模块筛选选中的树节点 id（'none' = 未归属）；测试点 / 用例审核与用例库按它和归属的项目模块比
     terminal: '',            // 端筛选（key；'' = 全部）
     moduleCounts: null,      // 页面可写入 {模块名: 数量} 用于树上计数
+    moduleIdCounts: null,    // 页面可写入 {模块 id: 直接归到它的数量, '': 未归属数量}；树上显示时连下级一起算，优先于 moduleCounts
     pickerOpen: false,
   }),
   getters: {
@@ -54,14 +56,14 @@ export const useScopeStore = defineStore('scope', {
       this.project = name || ''
       const p = this.projects.find(x => x.project === name)
       if (p) this.line = p.business_line || ''
-      this.module = ''; this.terminal = ''; this.moduleCounts = null
+      this.module = ''; this.moduleId = ''; this.terminal = ''; this.moduleCounts = null; this.moduleIdCounts = null
       if (persist) { localStorage.setItem('tg_project', this.project); localStorage.setItem('tg_line', this.line) }
       if (this.project) this.loadModules(); else this.modules = { tree: [], deleted: [], max_depth: 5 }
     },
     setLine(line) {
       this.line = line || ''
       this.project = ''
-      this.module = ''; this.terminal = ''
+      this.module = ''; this.moduleId = ''; this.terminal = ''
       localStorage.setItem('tg_project', ''); localStorage.setItem('tg_line', this.line)
       this.modules = { tree: [], deleted: [], max_depth: 5 }
     },
@@ -73,7 +75,7 @@ export const useScopeStore = defineStore('scope', {
         this.modulesFor = this.project
       } catch { this.modules = { tree: [], deleted: [], max_depth: 5 } }
     },
-    setModule(name) { this.module = name || '' },
+    setModule(name, id = '') { this.module = name || ''; this.moduleId = name ? (id || '') : '' },
     setTerminal(key) { this.terminal = key || '' },
   },
 })

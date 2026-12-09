@@ -123,3 +123,70 @@ async def test_exec_count_and_report_execution(client):
     # 项目过滤：其他项目为空
     ex_other = (await client.get("/api/v1/reports/summary?days=0&project=别的")).json()["execution"]
     assert ex_other["executed_cases"] == 0 and ex_other["fail_reasons"] == []
+
+
+async def test_文档模块归属项目模块(client):
+    """测试点 / 用例里的模块名按名称自动对到项目模块树（优先同一个端下面的），可人工改归属；用例库按归属的项目模块筛选与计数。"""
+    project = "归属项目"
+    await client.post("/api/v1/projects", json={"name": project})
+
+    async def mod(name, parent=None, kind=None):
+        r = await client.post(f"/api/v1/projects/{project}/modules", json={"name": name, "parent_id": parent, "kind": kind})
+        assert r.status_code == 200, r.text
+        return r.json()["module_id"]
+
+    h5 = await mod("H5", kind="terminal")
+    account = await mod("账号", h5)
+    login = await mod("登录", account)
+    order = await mod("订单", h5)
+    task_id = await _task(
+        client,
+        make_case(),                                                              # 模块「登录」
+        make_case(case_id="TC-下单-001", module="2 下单页", title="验证下单成功"),
+        make_case(case_id="TC-支付-001", module="支付", title="验证支付成功"),
+        project=project,
+    )
+    links = (await client.get(f"/api/v1/tasks/{task_id}")).json()["module_links"]
+    assert links["登录"] == {"module_id": login, "path": "H5/账号/登录", "match": "exact"}
+    assert links["2 下单页"]["module_id"] == "" and links["支付"]["match"] == "none"   # 对不上的是未归属
+
+    # 人工指定：归到「订单」；不能归到端上；任务里没有的模块名 404
+    r = await client.post(f"/api/v1/tasks/{task_id}/module-links", json={"module": "2 下单页", "module_id": order})
+    assert r.status_code == 200 and r.json()["module_links"]["2 下单页"] == {"module_id": order, "path": "H5/订单", "match": "manual"}
+    assert (await client.post(f"/api/v1/tasks/{task_id}/module-links", json={"module": "支付", "module_id": h5})).status_code == 400
+    assert (await client.post(f"/api/v1/tasks/{task_id}/module-links", json={"module": "没有", "module_id": order})).status_code == 404
+    # 人工定为不归属（不再自动对应）→ 恢复自动
+    r = await client.post(f"/api/v1/tasks/{task_id}/module-links", json={"module": "登录", "module_id": ""})
+    assert r.json()["module_links"]["登录"] == {"module_id": "", "path": "", "match": "manual"}
+    r = await client.post(f"/api/v1/tasks/{task_id}/module-links", json={"module": "登录", "module_id": None})
+    assert r.json()["module_links"]["登录"]["match"] == "exact"
+
+    await client.post(f"/api/v1/tasks/{task_id}/review",
+                      json={"items": [{"case_id": c, "action": "accept"} for c in ("TC-登录-001", "TC-下单-001", "TC-支付-001")]})
+    data = (await client.get("/api/v1/cases", params={"project": project})).json()
+    assert data["module_id_counts"] == {login: 1, order: 1, "": 1}
+    assert {c["case_id"]: c["module_path"] for c in data["cases"]} == {"TC-登录-001": "H5/账号/登录", "TC-下单-001": "H5/订单", "TC-支付-001": ""}
+    # 选上级模块连下级一起算；none = 未归属
+    by = lambda mid: client.get("/api/v1/cases", params={"project": project, "module_id": mid})
+    assert [c["case_id"] for c in (await by(account)).json()["cases"]] == ["TC-登录-001"]
+    assert [c["case_id"] for c in (await by(order)).json()["cases"]] == ["TC-下单-001"]
+    assert [c["case_id"] for c in (await by("none")).json()["cases"]] == ["TC-支付-001"]
+    # 模块树后来补了「支付」→ 自动对应立即生效；指定的模块被删 → 退回自动对应
+    pay = await mod("支付", h5)
+    assert (await client.get(f"/api/v1/tasks/{task_id}")).json()["module_links"]["支付"] == {"module_id": pay, "path": "H5/支付", "match": "exact"}
+    assert (await client.delete(f"/api/v1/projects/{project}/modules/{order}")).status_code == 200
+    assert (await client.get(f"/api/v1/tasks/{task_id}")).json()["module_links"]["2 下单页"]["match"] == "none"
+
+
+def test_自动对应只在同一个端下面找():
+    from app.module_links import auto_link
+
+    nodes = [{"module_id": "a", "name": "活动入口", "path": "H5/活动入口", "terminal": "h5"},
+             {"module_id": "b", "name": "活动入口", "path": "PC/活动入口", "terminal": "pc"},
+             {"module_id": "c", "name": "优惠券列表", "path": "后台/优惠券列表", "terminal": "admin"}]
+    tree = {"nodes": nodes, "by_id": {n["module_id"]: n for n in nodes}, "terminals": {"h5", "pc", "admin"}, "sig": 1}
+    assert auto_link("PC 活动页-活动入口", "pc", tree) == ("b", "name")
+    assert auto_link("H5 活动页-活动入口", "h5", tree) == ("a", "name")
+    assert auto_link("1 优惠券列表页", "admin", tree) == ("c", "fuzzy")      # 章节序号不参与比对
+    assert auto_link("1 优惠券列表页", "h5", tree) == ("", "none")           # 别的端下面的不算
+    assert auto_link("1 优惠券列表页", "other", tree) == ("c", "fuzzy")      # 端没建在项目里：整棵树里找

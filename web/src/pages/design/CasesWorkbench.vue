@@ -26,6 +26,8 @@ import PointChat from './components/PointChat.vue'
 import CaseDetail from './components/CaseDetail.vue'
 import CaseNewDialog from './components/CaseNewDialog.vue'
 import { useReviewSession, nextPendingId, sourceText } from './components/WbSession'
+import WbModuleLinkDialog from './components/WbModuleLinkDialog.vue'
+import { useModuleLinks, looseMatch, MATCH_TEXT } from './components/moduleLinks'
 
 const route = useRoute(), router = useRouter(), scope = useScopeStore(), auth = useAuthStore(), ui = useUiStore(), badge = useBadgeStore()
 const tid = computed(() => route.params.tid || '')
@@ -58,7 +60,10 @@ const page = computed({ get: () => Math.max(1, +route.query.page || 1), set: v =
 const q = ref(''), prio = ref('')
 
 /* ---------- 筛选 ---------- */
-const inScope = computed(() => cases.value.filter(c => (!scope.module || (c.module || '').includes(scope.module)) && (!terminal.value || c.terminal === terminal.value)))
+/* 模块筛选：按文档模块归属的项目模块比（选上级模块连下级一起算；「未归属」= 没对上模块树的） */
+const { linkOf, inModule, writeCounts } = useModuleLinks(task, scope)
+const linkDlg = ref({ open: false, module: '' })
+const inScope = computed(() => cases.value.filter(c => inModule(c.module) && (!terminal.value || c.terminal === terminal.value)))
 const stat = computed(() => ({ total: inScope.value.length, pending: inScope.value.filter(c => c.st === 'pending').length, approved: inScope.value.filter(c => c.st === 'approved').length, rejected: inScope.value.filter(c => c.st === 'rejected').length, draft: inScope.value.filter(c => c.st === 'draft').length }))
 const shown = computed(() => {
   const kw = q.value.trim().toLowerCase()
@@ -67,7 +72,7 @@ const shown = computed(() => {
 })
 /* 左列表分页：按筛选结果切片再按模块分组；选中项变化时翻到它所在页，翻页时选中新页第一条；搜索 / 优先级 / 模块筛选变化回第 1 页 */
 const { size: pageSize, total: pageTotal, cur: curPage, rows: pageCases, pageOf } = usePager(shown, { page })
-watch([q, prio, () => scope.module], () => { if (page.value !== 1 && tab.value === 'cases') page.value = 1 })
+watch([q, prio, () => scope.moduleId], () => { if (page.value !== 1 && tab.value === 'cases') page.value = 1 })
 const groups = computed(() => groupRows(pageCases.value, c => c.module))
 /* 脑图视图：需求 → 模块 → 用例（优先级 / 状态）→ 前置条件、步骤 → 预期；画的是当前筛选的全部（不分页），点节点在右侧审核 */
 const view = computed({ get: () => (route.query.view === 'mind' ? 'mind' : 'list'), set: v => setQ({ view: v === 'mind' ? 'mind' : '' }) })
@@ -95,8 +100,8 @@ watch([pageCases, loading], () => {
   if (!cur.value || !onPage) { const first = pageCases.value[0]; if (first && first.uid !== sel.value) sel.value = first.uid }
 })
 function goPage(p) { setQ({ page: p > 1 ? String(p) : '', sel: '' }) }
-watch([cases, () => scope.flatModules], () => { if (!task.value) return; const counts = {}; scope.flatModules.forEach(n => { counts[n.name] = cases.value.filter(c => (c.module || '').includes(n.name)).length }); scope.moduleCounts = counts }, { immediate: true })
-onBeforeUnmount(() => { scope.moduleCounts = null; stopEditing() })
+watch([cases, () => task.value?.module_links], () => { if (task.value) writeCounts(cases.value) }, { immediate: true })
+onBeforeUnmount(() => { stopEditing() })
 const terminalTabs = computed(() => {
   const cnt = {}; cases.value.forEach(c => { cnt[c.terminal] = (cnt[c.terminal] || 0) + 1 })
   return [{ key: '', label: '全部端', count: cases.value.length }, ...(task.value?.terminals || []).filter(t => cnt[t.key]).map(t => ({ key: t.key, label: t.label, count: cnt[t.key] }))]
@@ -336,7 +341,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
         <template v-else>
         <div class="list-scroll">
           <template v-for="([m, list]) in groups" :key="m">
-            <div class="grp"><span :title="m" class="cw-grp" @click="toggleModule(m)">{{ m }}</span><span>{{ list.length }}</span></div>
+            <div class="grp"><span class="wb-grp-l"><span :title="m" class="cw-grp" @click="toggleModule(m)">{{ m }}</span><span class="wb-link" :class="{ none: !linkOf(m).module_id, loose: looseMatch(linkOf(m)) }" :title="`归属的项目模块：${linkOf(m).path || '未归属'}（${MATCH_TEXT[linkOf(m).match]}）${canEdit ? '，点击调整' : ''}`" @click.stop="canEdit && (linkDlg = { open: true, module: m })">→ {{ linkOf(m).path || '未归属' }}<template v-if="looseMatch(linkOf(m))"> ?</template></span></span><span>{{ list.length }}</span></div>
             <div v-for="c in list" :key="c.uid" :data-uid="c.uid" class="item" :class="{ ok: c.st === 'approved', rej: c.st === 'rejected', sel: c.uid === sel }" @click="select(c.uid)">
               <input type="checkbox" :checked="checked.has(c.uid)" @click.stop @change="toggleCheck(c.uid)" />
               <TgPrio :p="c.priority" /><span class="ttl" :title="c.title">{{ c.title }}</span>
@@ -400,6 +405,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
 
     <CaseNewDialog v-model="newOpen" :modules="modules" :busy="busy" @save="addCase" />
     <WbImportDialog v-model="importOpen" :tid="tid" @imported="imported" />
+    <WbModuleLinkDialog v-model="linkDlg.open" :task-id="tid" :project="project" :module="linkDlg.module" :link="linkOf(linkDlg.module)" :count="cases.filter(c => c.module === linkDlg.module).length" unit="条用例" @saved="reload(true)" />
     <TgDialog v-model="batchOpen" title="批量维护" :ok="`应用到 ${checked.size} 条`" :busy="busy" :ok-disabled="!batch.value.trim()" @ok="batchMaintain(batch.action, batch.value.trim())">
       <TgField label="操作"><select v-model="batch.action" class="select" @change="batch.value = batch.action === 'set_priority' ? 'P1' : ''"><option value="set_priority">改优先级</option><option value="set_module">改模块</option><option value="set_keywords">替换标签</option><option value="add_keywords">追加标签</option></select></TgField>
       <TgField :label="batch.action === 'set_priority' ? '优先级' : batch.action === 'set_module' ? '模块名' : '标签（逗号或顿号分隔）'" required>
@@ -416,7 +422,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
 .wb-all label { gap: 5px; cursor: pointer; }
 .wb-all .link { cursor: pointer; }
 .cw-search { flex: 1; min-width: 120px; }
-.cw-grp { cursor: pointer; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cw-grp { cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .list-tools .seg { flex-wrap: wrap; }
 .kv .tiny { white-space: pre-line; }
 </style>

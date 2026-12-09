@@ -8901,14 +8901,18 @@ async def backfill_all_knowledge(request: Request) -> dict:
 async def list_all_cases(
     request: Request, project: str | None = None, module: str = "", priority: str = "",
     review: str = "", keyword: str = "", page: int = 1, page_size: int = 20, business_line: str = "",
-    exec_status: str = "", created_by: str = "",
+    exec_status: str = "", created_by: str = "", module_id: str = "",
 ) -> dict:
     """全库用例列表（测试用例页）：只收录审核通过的正式用例——待审核 / 已驳回 / 草稿用例留在各自任务的用例审核页，
     不进入用例中心；跨项目/任务聚合，支持筛选与分页（20/50/100/200，默认 20）。
 
     筛选：模块 / 优先级 / 最新执行状态（exec_status=none 未执行，pass / fail / blocked / skipped）/ 创建人 /
     关键词（编号、标题、模块、关键词、前置条件、备注、来源测试点、步骤与预期）。
-    返回 module_counts（当前项目范围各模块正式用例数）与 creators 供下拉。"""
+    每条带归属的项目模块 module_id / module_path / module_match（见 app/module_links.py）；module_id 按项目模块筛选
+    （含其下级模块，none = 未归属）。
+    返回 module_counts（当前项目范围各模块正式用例数）、module_id_counts（按归属的项目模块计数，空串键 = 未归属）
+    与 creators 供下拉。"""
+    from app.module_links import NONE
     from app.reports import project_cases
 
     if page_size not in CASE_PAGE_SIZES:
@@ -8925,14 +8929,28 @@ async def list_all_cases(
         records = [r for r in records if (r.context or {}).get("project") in line_projects]
     rows = [r for r in project_cases(records, project or None, plans=request.app.state.plans.list())
             if r["review"] == "approved"]
+    by_task = {r.task_id: r for r in records}
+    trees: dict = {}
+    links_of: dict[str, dict] = {}
     module_counts: dict[str, int] = {}
+    module_id_counts: dict[str, int] = {}
     for r in rows:
         if r["module"]:
             module_counts[r["module"]] = module_counts.get(r["module"], 0) + 1
+        if r["task_id"] not in links_of:
+            links_of[r["task_id"]] = _task_module_links(request, by_task[r["task_id"]], trees)
+        link = links_of[r["task_id"]].get(str(r["module"] or "").strip()) or {}
+        r["module_id"], r["module_path"], r["module_match"] = link.get("module_id", ""), link.get("path", ""), link.get("match", "none")
+        module_id_counts[r["module_id"]] = module_id_counts.get(r["module_id"], 0) + 1
     modules = sorted(module_counts)
     creators = sorted({r["created_by"] for r in rows if r.get("created_by")})
     if module:
         rows = [r for r in rows if r["module"] == module]
+    if module_id == NONE:
+        rows = [r for r in rows if not r["module_id"]]
+    elif module_id:
+        wanted = {module_id, *request.app.state.modules.descendants(module_id)}
+        rows = [r for r in rows if r["module_id"] in wanted]
     if priority:
         rows = [r for r in rows if r["priority"] == priority]
     if review and review != "approved":  # 用例中心只有正式用例，其他阶段一律为空
@@ -8963,7 +8981,7 @@ async def list_all_cases(
     return {
         "cases": rows[start:start + page_size],
         "total": total, "page": page, "page_size": page_size, "pages": pages,
-        "modules": modules, "module_counts": module_counts, "creators": creators,
+        "modules": modules, "module_counts": module_counts, "module_id_counts": module_id_counts, "creators": creators,
     }
 
 
@@ -10079,7 +10097,48 @@ async def get_task(request: Request, task_id: str) -> dict:
             "points_pending_generation": [p["tp_id"] for tp in pending for p in tp["points"]],
             "terminals": terminal_options(task_terminal_keys(record.analysis)),   # 端清单 + 这个任务里文档自有的端
             "point_terminals": point_terminal_stats((record.analysis or {}).get("test_points") or [], _generated_tp_ids(record)),
-            "case_terminals": case_terminals(record)}
+            "case_terminals": case_terminals(record),
+            "module_links": _task_module_links(request, record)}
+
+
+def _task_module_links(request: Request, record: TaskRecord, trees: dict | None = None) -> dict[str, dict]:
+    """任务里每个文档模块归到项目模块树的哪个节点（见 app/module_links.py）；trees 为按项目缓存的模块清单。"""
+    from app.module_links import project_nodes, task_links
+
+    project = (record.context or {}).get("project") or ""
+    trees = trees if trees is not None else {}
+    if project not in trees:
+        trees[project] = project_nodes(request.app.state.modules, project)
+    return task_links(record, trees[project])
+
+
+class ModuleLinkBody(BaseModel):
+    module: str                      # 文档模块名（测试点分组 / 用例上的模块）
+    module_id: str | None = None     # 归到的项目模块 id；空串 = 不归属任何模块；null = 恢复自动对应
+
+
+@router.post("/api/v1/tasks/{task_id}/module-links")
+async def set_task_module_link(request: Request, task_id: str, body: ModuleLinkBody) -> dict:
+    """人工指定文档模块归属的项目模块。只改归属，测试点 / 用例上的模块名、版本与审核状态都不变。"""
+    from app.module_links import set_link, task_module_names
+
+    record = _task(request, task_id, "point.edit" if _has_perm(request, "point.edit") else "case.edit")   # 能改测试点或用例的都能调
+    name = body.module.strip()
+    if name not in task_module_names(record):
+        raise HTTPException(status_code=404, detail=f"任务里没有这个模块: {name}")
+    mstore = request.app.state.modules
+    target = ""
+    if body.module_id:
+        node = mstore.get(body.module_id)
+        if node is None or node.get("deleted_at") or node["project"] != (record.context or {}).get("project"):
+            raise HTTPException(status_code=400, detail="归属的模块不在本项目的模块树里")
+        if node.get("kind") == "terminal":
+            raise HTTPException(status_code=400, detail="不能直接归到端上，请选端下面的模块")
+        target = mstore.path(body.module_id)
+    set_link(record, name, body.module_id)
+    request.app.state.tasks.save(record)
+    request.state.audit_detail = f"{name} → {target or ('恢复自动对应' if body.module_id is None else '不归属')}"
+    return {"task_id": task_id, "module_links": _task_module_links(request, record)}
 
 
 # ---- 编辑占用提示（完整需求 11 章）：内存瞬态状态，重启即清（占用本就随会话失效）----
