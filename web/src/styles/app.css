@@ -53,7 +53,10 @@ svg{vertical-align:middle;flex-shrink:0}
 .scoped-sidebar{width:218px;flex-shrink:0;background:var(--side);border-right:1px solid var(--side-line);display:flex;flex-direction:column}
 .side-topline{padding:13px 14px 11px;border-bottom:1px solid #e8ebf0;display:flex;align-items:center;justify-content:space-between;gap:6px;color:#3b526c;font-size:12px;font-weight:740}
 .side-topline .badge{font-size:10px}
-.side-hint{padding:8px 14px 2px;font-size:11px;color:#818b99;display:flex;justify-content:space-between;align-items:center;white-space:nowrap}
+.side-hint{padding:2px 14px 2px;font-size:11px;color:#818b99;display:flex;justify-content:space-between;align-items:center;gap:8px;white-space:nowrap;min-width:0}
+.side-hint-name{display:block;padding-top:8px;color:#5b6675;font-weight:650;overflow:hidden;text-overflow:ellipsis}
+.side-hint-text{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.side-hint a{flex:none}
 .side-hint a{color:#1a73d9;font-weight:700}
 .module-choice{background:transparent;color:#48607e;width:100%;display:flex;align-items:center;gap:7px;text-align:left;border:0;padding:0 14px;height:36px;font-size:12.5px;border-radius:0}
 .module-choice:hover{background:#e9f0fa;color:#1c4e98}

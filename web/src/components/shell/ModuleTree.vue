@@ -34,7 +34,8 @@ function pick(n) {
 <template>
   <aside class="scoped-sidebar">
     <div class="side-topline"><TgIcon name="layers" :size="15" /> 业务模块筛选 <span class="badge blue">按端</span></div>
-    <div class="side-hint">{{ scope.project || '未选择项目' }} · {{ ends.length }} 个端 · {{ scope.flatModules.length - ends.length }} 个模块 · <router-link :to="{ name: 'modules' }">管理端与模块</router-link></div>
+    <div class="side-hint side-hint-name" :title="scope.project">{{ scope.project || '未选择项目' }}</div>
+    <div class="side-hint"><span class="side-hint-text">{{ ends.length }} 个端 · {{ scope.flatModules.length - ends.length }} 个模块</span><router-link :to="{ name: 'modules' }">管理端与模块</router-link></div>
     <div class="tree-group">端</div>
     <div class="seg side-seg">
       <button type="button" :class="{ on: !scope.terminal }" @click="scope.setTerminal('')">全部端</button>
