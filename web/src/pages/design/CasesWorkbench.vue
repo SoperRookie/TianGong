@@ -259,7 +259,17 @@ const dupCheck = () => tool('用例查重', () => post('/cases/dup-check'), r =>
 const dupAct = ({ key, action, note }) => tool(action === 'ignore' ? '忽略重复对' : '重开重复对', () => post(`/cases/dup-pairs/${encodeURIComponent(key)}`, { action, note }))
 const dupDelete = async id => { const c = byId(id); if (c) await remove(c) }
 const addCase = body => tool('新增用例', () => post('/cases', body), r => { newOpen.value = false; filter.value = 'draft'; select(r.case.uid); return `已新增 ${r.case.case_id}（草稿，提交评审后进入待审核）` })
-const imported = r => { reload(true); filter.value = 'draft'; session.note(`已导入 ${r.imported} 条草稿，跳过 ${r.skipped} 行`) }
+const importNote = r => [`已导入 ${r.imported} 条草稿`, r.points_imported ? `${r.points_imported} 条没有步骤的作为测试点导入` + (r.ai_filling ? `（${r.ai_filling} 条 AI 正在补齐，完成后进入待审）` : '（在测试点审核页待审核）') : '', r.duplicates ? `${r.duplicates} 条标题重复需人工处理` : '', r.skipped ? `跳过 ${r.skipped} 行` : ''].filter(Boolean).join('，')
+const imported = r => { reload(true); filter.value = r.imported ? 'draft' : 'all'; session.note(importNote(r), r.duplicates ? 'warn' : '') }
+/* 后台生成中（导入的测试点交 AI 补齐 / 新通过的测试点增量生成）：轮询到任务回到已完成 */
+const generating = computed(() => ['running', 'queued'].includes(task.value?.status))
+let pollTimer = null
+watch(() => [task.value?.status, task.value?.progress], () => { clearTimeout(pollTimer); if (generating.value) pollTimer = setTimeout(() => reload(true), 4000) }, { immediate: true })
+watch(generating, (now, was) => { if (was && !now && task.value?.status === 'completed') session.note(task.value.error ? `AI 生成没有完成：${task.value.error}` : 'AI 生成完成，新用例已进入待审', task.value.error ? 'err' : '') })
+onBeforeUnmount(() => clearTimeout(pollTimer))
+/* 需人工处理：在待处置的疑似重复对里的用例（导入时标题重复的会直接进来） */
+const dupUids = computed(() => { const s = new Set(); for (const d of task.value?.case_dup_pairs || []) if (d.status === 'open') { if (d.a_uid) s.add(d.a_uid); if (d.b_uid) s.add(d.b_uid) } return s })
+function openDupOf(uid) { const d = (task.value?.case_dup_pairs || []).find(x => x.status === 'open' && (x.a_uid === uid || x.b_uid === uid)); if (d) setQ({ tab: 'dup', sel: d.key, page: '' }) }
 async function exportCases(fmt, scopeArg, layout = '') {
   try { const name = await api.download(`/api/v1/tasks/${tid.value}/files/${fmt}`, '', { scope: scopeArg, terminal: terminal.value, layout }); session.note(`已导出 ${name}`) } catch (e) { ui.error(e) }
 }
@@ -314,7 +324,8 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
         <TgDropdown label="⋯" :items="moreItems" />
       </template>
       <template #banner>
-        <div v-if="!completed" class="information mb">任务状态「{{ task.status }}」，用例评审只在任务完成后可用。<router-link :to="{ name: 'points', params: { tid } }">去测试点审核 →</router-link></div>
+        <div v-if="generating" class="information mb"><span class="spinner" /><span>AI 正在为测试点生成用例（导入时没有步骤的行由 AI 补齐步骤与预期），完成后自动刷新，新用例进入待审；生成期间不能编辑和审核。<router-link :to="{ name: 'points', params: { tid } }">看测试点 →</router-link></span></div>
+        <div v-else-if="!completed" class="information mb">任务状态「{{ task.status }}」，用例评审只在任务完成后可用。<router-link :to="{ name: 'points', params: { tid } }">去测试点审核 →</router-link></div>
         <div v-if="offline" class="information mb">离线终稿已回传{{ offline.applied ? '并以终稿为准' : '（仅留痕）' }}：{{ offline.filename }} · {{ offline.by }} {{ fmtTime(offline.at) }}<template v-if="offline.stats"> · 采纳率 {{ ((offline.stats.adoption_rate || 0) * 100).toFixed(1) }}%（改 {{ offline.stats.modified }} / 增 {{ offline.stats.added }} / 删 {{ offline.stats.deleted }}）</template></div>
         <div v-if="conflict" class="attention mb">{{ conflict }}<button type="button" class="btn small" @click="reload(); conflict = ''">重新加载</button></div>
         <div v-for="(h, i) in hints" :key="i" class="attention mb">{{ h }}<button type="button" class="btn small" @click="hints.splice(i, 1)">知道了</button></div>
@@ -350,6 +361,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
             <div v-for="c in list" :key="c.uid" :data-uid="c.uid" class="item" :class="{ ok: c.st === 'approved', rej: c.st === 'rejected', sel: c.uid === sel }" @click="select(c.uid)">
               <input type="checkbox" :checked="checked.has(c.uid)" @click.stop @change="toggleCheck(c.uid)" />
               <TgPrio :p="c.priority" /><span class="ttl" :title="c.title">{{ c.title }}</span>
+              <span v-if="dupUids.has(c.uid)" class="badge orange" title="与另一条用例重复（导入时标题相同或查重判定），点击去「疑似重复」处置：删掉一条或确认都保留" @click.stop="openDupOf(c.uid)">需人工处理</span>
               <span v-if="c.st === 'draft'" class="badge gray">草稿</span>
               <span v-else-if="(c.source || 'ai') !== 'ai'" class="badge" :class="['manual', 'import'].includes(c.source) ? 'green' : 'purple'">{{ sourceText(c.source) }}</span>
               <span class="st"></span>

@@ -1,6 +1,7 @@
 <script setup>
 /* 表格导入五步：选文件（Excel / CSV / XMind / 禅道导出，可多选）→ 上传解析 → 预览逐行校验 → 确认导入（有错误行须显式只导有效行）。
    传 tid 时导入到该任务；不传时直接导入到项目，确认时自动新建一个用例集承接（历史用例迁移不用先建任务）。
+   两种行不算错误：没有操作步骤的（脑图里只有标题的节点）作为测试点导入，默认交 AI 补齐成用例；标题重复的照常导入，导入后标「需人工处理」。
    预览时后端按文件里的模块名（没写模块的按标题）识别归属的项目模块，这里列出来逐组确认或改选，确认导入时一并提交。 */
 import { ref, watch, computed } from 'vue'
 import { api, seg } from '@/api/client'
@@ -17,8 +18,10 @@ const base = computed(() => props.tid ? `/api/v1/tasks/${props.tid}` : `/api/v1/
 const ready = computed(() => files.value.length > 0 && (!!props.tid || !!project.value))
 const defaultTitle = () => (files.value[0]?.name || '').replace(/\.[^.]+$/, '').slice(0, 80)
 function pick(e) { files.value = [...e.target.files]; preview.value = null; if (!props.tid && !title.value.trim()) title.value = defaultTitle() }
-const files = ref([]), preview = ref(null), busy = ref(false), onlyValid = ref(false), err = ref('')
-watch(() => props.modelValue, v => { if (v) { files.value = []; preview.value = null; onlyValid.value = false; err.value = ''; title.value = ''; project.value = scope.project || projects.value[0]?.project || '' } })
+const files = ref([]), preview = ref(null), busy = ref(false), onlyValid = ref(false), err = ref(''), aiFill = ref(true)
+const asPoints = computed(() => preview.value?.as_points || 0), dupN = computed(() => preview.value?.duplicates || 0)
+const okLabel = computed(() => { const p = preview.value; if (!p) return '上传并预览'; const n = p.total - p.errors, c = n - asPoints.value; return (hasErrors.value ? '只导入无错误的 ' : '导入 ') + (asPoints.value ? `${c} 条用例 + ${asPoints.value} 条测试点` : `${n} 行`) })
+watch(() => props.modelValue, v => { if (v) { files.value = []; preview.value = null; onlyValid.value = false; aiFill.value = true; err.value = ''; title.value = ''; project.value = scope.project || projects.value[0]?.project || '' } })
 watch(project, () => { preview.value = null })
 const moduleMap = ref({})   // 分组键 → 归属的项目模块路径（空串 = 保留文件里的模块名）
 const MATCH = { exact: ['路径一致', 'green'], name: ['名称一致', 'green'], parent: ['只对上上级模块', 'orange'], fuzzy: ['名称相近', 'orange'], title: ['按标题识别', 'orange'], none: ['未识别', 'gray'] }
@@ -53,12 +56,12 @@ async function confirm() {
   if (pathMissing.value) { err.value = '有模块选了「建进模块树」但没填新建路径'; return }
   if (hasErrors.value && !onlyValid.value) { err.value = `${preview.value.errors} 行存在错误，请修正后重新上传，或勾选「只导入无错误行」`; return }
   busy.value = true; err.value = ''
-  try { const r = await api.post(`${base.value}/cases/import/confirm`, { token: preview.value.token, only_valid: onlyValid.value, module_map: Object.fromEntries(Object.entries(moduleMap.value).map(([k, v]) => [k, v === NEW ? '' : v])), create_paths: Object.fromEntries(toCreate.value.map(g => [g.key, cleanPath(newPaths.value[g.key])])), ...(props.tid ? {} : { title: title.value.trim() || defaultTitle() }) }); if (r.modules_created) scope.loadModules(true); emit('imported', r); emit('update:modelValue', false) } catch (e) { err.value = e.message } finally { busy.value = false }
+  try { const r = await api.post(`${base.value}/cases/import/confirm`, { token: preview.value.token, only_valid: onlyValid.value, ai_fill: aiFill.value, module_map: Object.fromEntries(Object.entries(moduleMap.value).map(([k, v]) => [k, v === NEW ? '' : v])), create_paths: Object.fromEntries(toCreate.value.map(g => [g.key, cleanPath(newPaths.value[g.key])])), ...(props.tid ? {} : { title: title.value.trim() || defaultTitle() }) }); if (r.modules_created) scope.loadModules(true); emit('imported', r); emit('update:modelValue', false) } catch (e) { err.value = e.message } finally { busy.value = false }
 }
 const template = () => api.download('/api/v1/cases/import-template', '用例导入模板.xlsx').catch(ui.error)
 </script>
 <template>
-  <TgDialog :model-value="modelValue" title="表格导入用例" :ok="preview ? (hasErrors ? `只导入无错误的 ${preview.total - preview.errors} 行` : `导入 ${preview?.total || 0} 行`) : '上传并预览'" wide :busy="busy" :ok-disabled="!ready || (preview && ((hasErrors && !onlyValid) || pathMissing))" @update:modelValue="v => emit('update:modelValue', v)" @ok="confirm">
+  <TgDialog :model-value="modelValue" title="表格导入用例" :ok="okLabel" wide :busy="busy" :ok-disabled="!ready || (preview && ((hasErrors && !onlyValid) || pathMissing))" @update:modelValue="v => emit('update:modelValue', v)" @ok="confirm">
     <div v-if="!tid" class="row im-target">
       <TgField label="导入到项目" required><select v-model="project" class="select"><option v-for="p in projects" :key="p.project" :value="p.project">{{ p.project }}</option></select></TgField>
       <TgField label="用例集名称"><input v-model="title" class="field" maxlength="80" placeholder="缺省取文件名" /></TgField>
@@ -66,11 +69,18 @@ const template = () => api.download('/api/v1/cases/import-template', '用例导�
     <div class="row">
       <input type="file" multiple accept=".xlsx,.csv,.xmind,.xls,.html,.htm" @change="pick" />
       <span class="link tiny" @click="template">下载导入模板</span>
-      <span class="tiny muted">Excel / CSV / XMind / 禅道导出；{{ tid ? '' : '确认后自动新建一个用例集；' }}导入的用例为草稿，提交评审后进入待审核</span>
+      <span class="tiny muted">Excel / CSV / XMind / 禅道导出；{{ tid ? '' : '确认后自动新建一个用例集；' }}导入的用例为草稿，提交评审后进入待审核；没写步骤的作为测试点导入由 AI 补齐，标题重复的导入后需人工处理</span>
     </div>
     <div v-if="err" class="err-box mt">{{ err }}</div>
     <template v-if="preview">
       <div class="row mt small"><b>{{ preview.filename }}</b> · 共 {{ preview.total }} 行 · 错误 {{ preview.errors }} · 警告 {{ preview.warnings }}<label v-if="hasErrors" class="row tiny"><input type="checkbox" v-model="onlyValid" /> 只导入无错误行</label></div>
+      <div v-if="asPoints" class="information mt small"><div>
+        <b>{{ asPoints }} 行没有操作步骤</b>（脑图里只有标题的节点常见）：作为测试点导入。
+        <label v-if="preview.can_ai_fill" class="row tiny im-fill"><input type="checkbox" v-model="aiFill" /> 导入后立即由 AI 补齐步骤与预期，生成的用例进入待审（生成期间任务显示「生成中」，完成后自动回到已完成）</label>
+        <span v-else class="tiny muted">你的角色没有「用例 AI 操作」权限，测试点留在测试点审核页待审核，由有权限的人审核通过后生成用例。</span>
+        <span v-if="preview.can_ai_fill && !aiFill" class="tiny muted">不勾选：测试点留在测试点审核页待审核，审核通过后再生成用例。</span>
+      </div></div>
+      <div v-if="dupN" class="attention mt small"><span><b>{{ dupN }} 行标题重复</b>：照常导入，导入后标为「需人工处理」——重复的用例在用例审核页「疑似重复」里删掉一条或确认都保留；重复的测试点留在待审核，不自动补齐。</span></div>
       <template v-if="groups.length">
         <div class="row mt small"><b>模块归属</b><span class="tiny muted">{{ projectModules.length ? `已按项目模块树识别，${needCheck ? needCheck + ' 组把握不大请核对；' : ''}可逐组改选，确认导入后生效` : (canCreate ? '项目还没有模块树，可把文件里的模块建进模块树，或按文件里的模块名导入' : '项目还没有模块树，按文件里的模块名导入') }}</span>
           <button v-if="canCreate && creatable.length" type="button" class="btn small" @click="createAll">未识别的 {{ creatable.length }} 组一键建进模块树</button>
@@ -105,9 +115,9 @@ const template = () => api.download('/api/v1/cases/import-template', '用例导�
       </template>
       <div class="table-wrap im-wrap">
         <table class="table dense">
-          <thead><tr><th style="width:50px">行</th><th>标题</th><th style="width:140px">模块</th><th style="width:60px">优先级</th><th style="width:50px">步骤</th><th>校验</th></tr></thead>
+          <thead><tr><th style="width:50px">行</th><th>标题</th><th style="width:140px">模块</th><th style="width:60px">优先级</th><th style="width:64px">步骤</th><th>校验</th></tr></thead>
           <tbody>
-            <tr v-for="r in preview.rows" :key="r.file + r.row" :class="{ 'im-bad': r.errors.length }"><td>{{ r.row }}</td><td>{{ r.case.title }}</td><td>{{ moduleOf(r) }}</td><td>{{ r.case.priority }}</td><td>{{ (r.case.steps || []).length }}</td><td><span v-for="e in r.errors" :key="e" class="badge red im-b">{{ e }}</span><span v-for="w in r.warnings" :key="w" class="badge orange im-b">{{ w }}</span><span v-if="!r.errors.length && !r.warnings.length" class="badge green">通过</span></td></tr>
+            <tr v-for="r in preview.rows" :key="r.file + r.row" :class="{ 'im-bad': r.errors.length }"><td>{{ r.row }}</td><td>{{ r.case.title }}</td><td>{{ moduleOf(r) }}</td><td>{{ r.case.priority }}</td><td><span v-if="r.as_point" class="badge blue">测试点</span><template v-else>{{ (r.case.steps || []).length }}</template></td><td><span v-for="e in r.errors" :key="e" class="badge red im-b">{{ e }}</span><span v-for="w in r.warnings" :key="w" class="badge orange im-b">{{ w }}</span><span v-if="!r.errors.length && !r.warnings.length" class="badge green">通过</span></td></tr>
           </tbody>
         </table>
         <TgEmpty v-if="!preview.rows.length" title="文件里没有解析到用例" />
@@ -128,4 +138,5 @@ const template = () => api.download('/api/v1/cases/import-template', '用例导�
 .im-wrap { max-height: 40vh; overflow: auto; margin-top: 8px; }
 .im-bad td { background: #fdecee; }
 .im-b { margin: 0 4px 2px 0; }
+.im-fill { margin-top: 4px; gap: 6px; }
 </style>

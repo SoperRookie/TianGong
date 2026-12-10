@@ -2354,9 +2354,14 @@ async def _generate_confirmed(request: Request, task_id: str, test_points: list[
     rule_notes, rule_snapshot = _gather_rules(request.app, ctx.get("project"))
     # 故障恢复的落点：首次确认回到待确认（再点确认即可）；增量生成回到已完成（现有用例不动，新通过的点仍待生成）
     fallback = "completed" if merge_existing else "awaiting_confirmation"
+    requirement = ctx.get("requirement", "")
+    if ctx.get("manual"):   # 人工 / 导入的用例集没有需求文档：测试点来自导入的用例标题，生成与评审都按标题和常识来
+        requirement = (f"{requirement}\n\n本用例集没有需求文档。测试点是导入的历史用例标题（脑图等只有标题、没有步骤的格式），"
+                       "请按测试点描述与模块名、依常识补全前置条件、操作步骤与预期结果；每个测试点只生成一条用例，标题沿用测试点原文；"
+                       "拿不准的具体数值、文案不要编造，写成「按产品设定」。评审时不要因为没有需求原文而判不通过。")
     try:
         result = await run_generation(
-            ctx.get("requirement", ""),
+            requirement,
             llm=request.app.state.llm,
             model=ctx.get("model"),
             reviewer_model=ctx.get("reviewer_model"),
@@ -3024,25 +3029,30 @@ async def copy_case(request: Request, task_id: str, uid: str) -> dict:
 
 
 def _validate_import_rows(existing_titles: set[str], parsed: list[dict]) -> list[dict]:
-    """逐行校验：标题/步骤必填、优先级合法、文件内与任务内标题重复、模块缺省——错误行不得静默导入。
+    """逐行校验：标题必填、优先级合法、模块缺省——错误行不得静默导入。
     existing_titles 为目标任务里已有的用例标题；导入到新建的用例集时为空集。
+
+    两种情况不算错误，照常导入：
+    - 没有操作步骤（脑图里只有标题的节点很常见）：as_point=True，作为测试点导入，由 AI 补齐步骤与预期；
+    - 标题重复（与任务内已有用例，或文件内 / 跨文件）：dup=True，导入后标为「需人工处理」。
+      同标题的几行里，第一条有步骤的算原件（都没步骤就取第一条），其余的 dup_of 指向它在 rows 里的下标；
+      与任务内已有用例重复的 dup_of 为 None。
     步骤缺预期只给警告（历史用例多有简化，导入后可在用例维护中补充），不阻止导入。"""
     from app.templates.default import TestCase
 
-    seen: dict[str, str] = {}
     rows = []
     multi = len({raw.get("_file") for raw in parsed}) > 1
     for i, raw in enumerate(parsed, 1):
         errors, warnings = [], []
         file_name = raw.get("_file") or ""
         row_no = int(raw.get("_row") or i)
-        label = f"{file_name} 第 {row_no} 行" if multi else f"第 {row_no} 行"
         title = str(raw.get("title", "")).strip()
         if not title:
             errors.append("缺少用例标题")
         steps = [s for s in raw.get("steps") or [] if str(s.get("action", "")).strip()]
-        if not steps:
-            errors.append("缺少操作步骤")
+        as_point = not steps
+        if as_point:
+            warnings.append("没有操作步骤：作为测试点导入，由 AI 补齐步骤与预期")
         else:
             missing = [i for i, s in enumerate(steps, 1) if not str(s.get("expected", "")).strip()]
             if missing:
@@ -3054,23 +3064,41 @@ def _validate_import_rows(existing_titles: set[str], parsed: list[dict]) -> list
         if not module:
             warnings.append("缺少模块，按「未分组」导入")
             module = "未分组"
-        if title:
-            if title in existing_titles:
-                errors.append("与任务内已有用例标题重复")
-            if title in seen:
-                errors.append(f"与{seen[title]}标题重复")
-            else:
-                seen[title] = label
         case = {"module": module, "title": title, "priority": pr, "precondition": str(raw.get("precondition", "")),
                 "steps": steps or [{"action": "", "expected": ""}], "keywords": str(raw.get("keywords", "")),
                 "remark": str(raw.get("remark", "")), "extras": raw.get("extras") or {}}
-        if not errors:
+        if not errors and not as_point:
             try:
                 TestCase.model_validate({**case, "case_id": "TC-X-001"})
             except Exception as e:
                 errors.append(f"字段不合法: {str(e).splitlines()[0][:80]}")
         rows.append({"row": row_no, "file": file_name, "case": case, "errors": errors, "warnings": warnings,
+                     "label": f"{file_name} 第 {row_no} 行" if multi else f"第 {row_no} 行",
+                     "as_point": as_point, "dup": False, "dup_of": None,
                      "source_module": str(raw.get("module", "")).strip()})
+
+    by_title: dict[str, list[int]] = {}
+    for idx, r in enumerate(rows):
+        if r["case"]["title"] and not r["errors"]:   # 错误行不导入，不参与重复判断
+            by_title.setdefault(r["case"]["title"], []).append(idx)
+    for title, idxs in by_title.items():
+        if title in existing_titles:
+            primary = None
+        elif len(idxs) > 1:
+            primary = next((k for k in idxs if not rows[k]["as_point"]), idxs[0])
+        else:
+            continue
+        for k in idxs:
+            if k == primary:
+                continue
+            r = rows[k]
+            r["dup"], r["dup_of"] = True, primary
+            target = "任务内已有用例" if primary is None else rows[primary]["label"]
+            if r["as_point"]:   # 重复的测试点不自动补齐：留在待审核，人工确认要保留再生成
+                r["warnings"] = [w for w in r["warnings"] if not w.startswith("没有操作步骤")]
+                r["warnings"].append(f"没有操作步骤且与{target}标题重复：作为测试点导入，留在待审核、标为「需人工处理」，不自动补齐")
+            else:
+                r["warnings"].append(f"与{target}标题重复：照常导入，导入后标为「需人工处理」")
     return rows
 
 
@@ -3202,18 +3230,119 @@ async def _import_preview(request: Request, uploads: list[UploadFile], save_key:
             "module_groups": groups, "project_modules": project_modules,
             "can_create_modules": bool(project) and _has_perm(request, "version.manage"),
             "total": len(rows), "errors": sum(1 for r in rows if r["errors"]),
-            "warnings": sum(1 for r in rows if r["warnings"] and not r["errors"])}
+            "warnings": sum(1 for r in rows if r["warnings"] and not r["errors"]),
+            # 没步骤的行作为测试点导入、AI 补齐；标题重复的照常导入、标「需人工处理」
+            "as_points": sum(1 for r in rows if r["as_point"] and not r["errors"]),
+            "duplicates": sum(1 for r in rows if r["dup"] and not r["errors"]),
+            "can_ai_fill": _has_perm(request, "case.ai")}
 
 
-def _import_rows_to_add(rows: list[dict], only_valid: bool) -> tuple[list[dict], int]:
-    """确认导入前的把关：有错误行须显式只导有效行；返回（可导入用例, 跳过行数）。"""
+def _import_rows_to_add(rows: list[dict], only_valid: bool) -> tuple[list[dict], list[dict], int]:
+    """确认导入前的把关：有错误行须显式只导有效行；返回（按用例导入的行, 按测试点导入的行, 跳过行数）。"""
     bad = [r for r in rows if r["errors"]]
     if bad and not only_valid:
         raise HTTPException(status_code=400, detail=f"{len(bad)} 行存在错误，请修正后重新上传，或选择「只导入无错误行」")
-    good = [r["case"] for r in rows if not r["errors"]]
+    good = [r for r in rows if not r["errors"]]
     if not good:
         raise HTTPException(status_code=400, detail="没有可导入的有效行")
-    return good, len(bad)
+    return [r for r in good if not r["as_point"]], [r for r in good if r["as_point"]], len(bad)
+
+
+IMPORT_DUP_REASON = "导入时标题相同，需人工处理：删除其中一条，或确认两条都保留"
+
+
+def _import_apply(request: Request, record: TaskRecord, rows: list[dict], case_rows: list[dict], point_rows: list[dict],
+                  ai_fill: bool) -> dict:
+    """导入落库。有步骤的行追加为草稿用例；没步骤的行落成测试点（来源 import）；标题重复的标「需人工处理」：
+    - 重复的用例：和原件配成一对记进用例查重报告（dup_report.cases，source=import），在「疑似重复」里人工处置；
+    - 重复的测试点（与原件、任务内已有用例或已有测试点同文）：留在待审核并带警告，不自动补齐，人工审过再生成。
+    其余测试点在 ai_fill 且有「用例 AI 操作」权限时直接置为已通过，交给增量生成补齐步骤（见 _import_ai_fill）。
+
+    返回 {cases: 新增用例, points: 新增测试点, duplicates: 需人工处理条数, to_fill: 待 AI 补齐的测试点（按模块分组）}。
+    """
+    from app.tasks.points import (add_points, bump_tp_seq, find_point, generation_view, iter_points, same_point_text,
+                                  tp_seq_of)
+    from app.versions import ensure_versions
+
+    store = request.app.state.tasks
+    operator = _operator(request)
+    before = {str(c.get("title", "")).strip(): c for c in reversed((record.result or {}).get("cases") or [])}
+    added = _append_cases(request, record, [r["case"] for r in case_rows], "import", "import",
+                          f"用例导入（{len(case_rows)} 条）") if case_rows else []
+    uid_of = {id(r): c["uid"] for r, c in zip(case_rows, added)}
+    current = {str(c.get("uid")): c for c in record.result["cases"]}
+
+    pairs: list[dict] = []
+    for r in case_rows:
+        if not r["dup"]:
+            continue
+        origin = before.get(r["case"]["title"]) if r["dup_of"] is None else current.get(uid_of.get(id(rows[r["dup_of"]]), ""))
+        mine = current.get(uid_of[id(r)])
+        if origin is None or mine is None:
+            continue
+        pairs.append({"a": str(origin.get("case_id")), "a_title": str(origin.get("title")), "a_uid": str(origin.get("uid")),
+                      "b": str(mine.get("case_id")), "b_title": str(mine.get("title")), "b_uid": str(mine.get("uid")),
+                      "similarity": 1.0, "verdict": "重复", "source": "import", "reason": IMPORT_DUP_REASON})
+    if pairs:
+        report = record.dup_report or {"points": [], "resolved": []}
+        record.dup_report = {**report, "cases": [*(report.get("cases") or []), *pairs]}
+
+    points: list[dict] = []
+    to_fill: dict[str, list[dict]] = {}
+    dup_points = 0
+    if point_rows:
+        analysis = record.analysis if record.analysis is not None else {}
+        modules = analysis.setdefault("test_points", [])
+        existing_points = [(p.get("tp_id"), p.get("point", "")) for _, p in iter_points(modules)]
+        auto = ai_fill and _has_perm(request, "case.ai")
+        for r in point_rows:
+            case = r["case"]
+            basis = "导入的用例只有标题、没有步骤：按标题补全前置条件、操作步骤与预期结果，一个测试点一条用例，标题沿用测试点原文"
+            basis += f"；优先级 {case['priority']}" + (f"；前置条件：{case['precondition'].strip()}" if case["precondition"].strip() else "")
+            [pt] = add_points(modules, [{"module": case["module"], "point": case["title"], "basis": basis}], source="import",
+                              seq_floor=tp_seq_of(analysis), skip_similar=False)
+            _, point = find_point(modules, pt["tp_id"])
+            same = next((tp for tp, text in existing_points if same_point_text(text, case["title"])), None)
+            if r["dup"] or same:
+                target = ("任务内已有用例" if r["dup_of"] is None else f"导入的{rows[r['dup_of']]['label']}") if r["dup"] else f"已有测试点 {same}"
+                point["warnings"] = [*point.get("warnings", []), f"导入时与{target}标题重复，需人工处理：确认要保留再审核通过并生成用例，否则删除"]
+                dup_points += 1
+            elif auto:
+                point["status"], point["locked"] = "approved", True
+                to_fill.setdefault(case["module"], []).append(generation_view(point))
+            points.append(dict(point, module=case["module"]))
+        bump_tp_seq(analysis)
+        record.analysis = analysis
+        ensure_versions(record.task_id, "point", {p["tp_id"]: p for p in points}, by=operator, source="import",
+                        reason="用例导入：没有步骤的行作为测试点")
+    if pairs or points:
+        store.save(record)
+    return {"cases": added, "points": points, "duplicates": len(pairs) + dup_points,
+            "to_fill": [{"module": m, "points": pts} for m, pts in to_fill.items()]}
+
+
+async def _import_ai_fill(request: Request, record: TaskRecord, to_fill: list[dict]) -> None:
+    """导入的测试点交给 AI 补齐成用例：走任务完成后的增量生成（后台执行，结果并入现有用例，页面轮询任务状态）。
+    失败 / 取消回到已完成，这些测试点仍是「已通过、待生成」，在测试点页可以再点生成。"""
+    store = request.app.state.tasks
+    _ai_ctx(request, record)
+    store.set_progress(record.task_id, status="running", progress="generating_reviewing")
+    record.checkpoint = None
+    record.context = {**(record.context or {}), "resume_stage": "incremental"}
+    store.save(record)
+    await _run_confirmed(request, store, record.task_id, to_fill, True, merge_existing=True)
+
+
+def _import_summary(outcome: dict, skipped: int, remapped: int, created: int) -> tuple[dict, str]:
+    """确认导入的返回字段与操作日志文案（任务内导入 / 导入到项目共用）。"""
+    filling = sum(len(tp["points"]) for tp in outcome["to_fill"])
+    stats = {"imported": len(outcome["cases"]), "skipped": skipped, "modules_created": created,
+             "points_imported": len(outcome["points"]), "ai_filling": filling, "duplicates": outcome["duplicates"]}
+    detail = (f"导入 {len(outcome['cases'])} 条，跳过 {skipped} 行"
+              + (f"，{len(outcome['points'])} 行没有步骤作为测试点导入" + (f"（{filling} 条交 AI 补齐）" if filling else "") if outcome["points"] else "")
+              + (f"，{outcome['duplicates']} 条标题重复需人工处理" if outcome["duplicates"] else "")
+              + (f"，{remapped} 行归属到项目模块" if remapped else "") + (f"，新建 {created} 个模块" if created else ""))
+    return stats, detail
 
 
 @router.post("/api/v1/tasks/{task_id}/cases/import/preview")
@@ -3238,11 +3367,13 @@ class ImportConfirmBody(BaseModel):
     module_map: dict[str, str] | None = None  # 确认的模块归属：分组键 → 项目模块路径，空串保留文件里的模块名
     create_modules: list[str] = []            # 要按文件里的模块路径建进项目模块树的分组键（需「维护版本与模块」权限）
     create_paths: dict[str, str] = {}         # 分组键 → 人工改过的新建路径（/ 分层级），给了就按它建
+    ai_fill: bool = True                      # 没步骤的行作为测试点导入后，是否立即交 AI 补齐成用例（否则留在测试点页待审核）
 
 
 @router.post("/api/v1/tasks/{task_id}/cases/import/confirm")
 async def import_cases_confirm(request: Request, task_id: str, body: ImportConfirmBody) -> dict:
-    """Excel 导入第 5 步：确认导入。含错误行时须显式只导有效行；导入用例为草稿、来源 import、记首版。"""
+    """Excel 导入第 5 步：确认导入。含错误行时须显式只导有效行；导入用例为草稿、来源 import、记首版。
+    没步骤的行作为测试点导入并交 AI 补齐成用例（后台增量生成，任务暂为生成中）；标题重复的照常导入并标「需人工处理」。"""
     record = _case_task(request, task_id)
     cached = _IMPORT_CACHE.get(body.token)
     if not cached or cached["task_id"] != task_id:
@@ -3250,14 +3381,14 @@ async def import_cases_confirm(request: Request, task_id: str, body: ImportConfi
     _import_rows_to_add(cached["rows"], body.only_valid)  # 先把关，不过就不建模块
     remapped, created = _apply_module_map(request, (record.context or {}).get("project"), cached["rows"],
                                           body.module_map, body.create_modules, body.create_paths)
-    good, skipped = _import_rows_to_add(cached["rows"], body.only_valid)
-    added = _append_cases(request, record, good, "import", "import", f"Excel 导入（{len(good)} 条）")
+    case_rows, point_rows, skipped = _import_rows_to_add(cached["rows"], body.only_valid)
+    outcome = _import_apply(request, record, cached["rows"], case_rows, point_rows, body.ai_fill)
     _IMPORT_CACHE.pop(body.token, None)
-    request.state.audit_detail = (f"导入 {len(added)} 条，跳过 {skipped} 行" + (f"，{remapped} 行归属到项目模块" if remapped else "")
-                                  + (f"，新建 {created} 个模块" if created else ""))
-    logger.info("任务 {} 导入用例 {} 条（跳过错误行 {}）", task_id, len(added), skipped)
-    return {"task_id": task_id, "imported": len(added), "skipped": skipped, "modules_created": created,
-            "cases": record.result["cases"]}
+    stats, request.state.audit_detail = _import_summary(outcome, skipped, remapped, created)
+    logger.info("任务 {} 导入用例 {} 条、测试点 {} 条（跳过错误行 {}）", task_id, stats["imported"], stats["points_imported"], skipped)
+    if outcome["to_fill"]:
+        await _import_ai_fill(request, record, outcome["to_fill"])
+    return {"task_id": task_id, **stats, "status": record.status, "cases": record.result["cases"]}
 
 
 @router.post("/api/v1/projects/{name}/cases/import/preview")
@@ -3285,16 +3416,17 @@ async def import_project_cases_confirm(request: Request, name: str, body: Projec
         raise HTTPException(status_code=404, detail="预览已过期或不属于该项目，请重新上传")
     _import_rows_to_add(cached["rows"], body.only_valid)  # 先把关，不过就不建模块、不建用例集
     remapped, created = _apply_module_map(request, name, cached["rows"], body.module_map, body.create_modules, body.create_paths)
-    good, skipped = _import_rows_to_add(cached["rows"], body.only_valid)
+    case_rows, point_rows, skipped = _import_rows_to_add(cached["rows"], body.only_valid)
     record = _new_manual_task(request, name, body.title or "导入用例集", body.template_id)
-    added = _append_cases(request, record, good, "import", "import", f"Excel 导入（{len(good)} 条）")
+    outcome = _import_apply(request, record, cached["rows"], case_rows, point_rows, body.ai_fill)
     _IMPORT_CACHE.pop(body.token, None)
-    request.state.audit_detail = (f"新建用例集「{record.sources[0]}」，导入 {len(added)} 条，跳过 {skipped} 行"
-                                  + (f"，{remapped} 行归属到项目模块" if remapped else "")
-                                  + (f"，新建 {created} 个模块" if created else ""))
-    logger.info("项目 {} 导入用例 {} 条到新用例集 {}（跳过错误行 {}）", name, len(added), record.task_id, skipped)
-    return {"task_id": record.task_id, "project": name, "title": record.sources[0],
-            "imported": len(added), "skipped": skipped, "modules_created": created}
+    stats, detail = _import_summary(outcome, skipped, remapped, created)
+    request.state.audit_detail = f"新建用例集「{record.sources[0]}」，{detail}"
+    logger.info("项目 {} 导入用例 {} 条、测试点 {} 条到新用例集 {}（跳过错误行 {}）", name, stats["imported"],
+                stats["points_imported"], record.task_id, skipped)
+    if outcome["to_fill"]:
+        await _import_ai_fill(request, record, outcome["to_fill"])
+    return {"task_id": record.task_id, "project": name, "title": record.sources[0], **stats, "status": record.status}
 
 
 @router.get("/api/v1/cases/import-template")
@@ -4214,6 +4346,13 @@ async def dup_check_cases(request: Request, task_id: str) -> dict:
         judged = await run_case_dup_judge(request.app.state.llm, ctx.get("requirement", ""), pairs, cases, ctx.get("model")) if pairs else []
     except (MissingAPIKeyError, AllModelsFailedError, LLMOutputError) as e:
         raise HTTPException(status_code=502, detail=str(e))
+    # 导入时按标题相同标出的「需人工处理」不由 AI 复核结果覆盖：这次没判到的原样留着，人工处置后才算完
+    judged_keys = {frozenset((p.get("a_uid"), p.get("b_uid"))) for p in judged}
+    alive = {str(c.get("uid")) for c in cases}
+    kept = [p for p in ((record.dup_report or {}).get("cases") or [])
+            if p.get("source") == "import" and p.get("a_uid") in alive and p.get("b_uid") in alive
+            and frozenset((p.get("a_uid"), p.get("b_uid"))) not in judged_keys]
+    judged = [*judged, *kept]
     record.dup_report = {**(record.dup_report or {"points": [], "resolved": []}), "cases": judged}
     store.save(record)
     return {"task_id": task_id, "candidates": len(pairs), "duplicates": judged, "case_dup_pairs": dup_pair_entities(record, "cases")}
