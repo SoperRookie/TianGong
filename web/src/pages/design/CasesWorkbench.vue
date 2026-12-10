@@ -27,6 +27,7 @@ import CaseDetail from './components/CaseDetail.vue'
 import CaseNewDialog from './components/CaseNewDialog.vue'
 import { useReviewSession, nextPendingId, sourceText } from './components/WbSession'
 import WbModuleLinkDialog from './components/WbModuleLinkDialog.vue'
+import WbModuleLinkBatchDialog from './components/WbModuleLinkBatchDialog.vue'
 import { useModuleLinks, looseMatch, MATCH_TEXT } from './components/moduleLinks'
 
 const route = useRoute(), router = useRouter(), scope = useScopeStore(), auth = useAuthStore(), ui = useUiStore(), badge = useBadgeStore()
@@ -61,8 +62,11 @@ const q = ref(''), prio = ref('')
 
 /* ---------- 筛选 ---------- */
 /* 模块筛选：按文档模块归属的项目模块比（选上级模块连下级一起算；「未归属」= 没对上模块树的） */
-const { linkOf, inModule, writeCounts } = useModuleLinks(task, scope)
+const { links, linkOf, inModule, writeCounts } = useModuleLinks(task, scope)
 const linkDlg = ref({ open: false, module: '' })
+const batchLink = ref(false)
+const linkCounts = computed(() => { const o = {}; cases.value.forEach(x => { o[x.module] = (o[x.module] || 0) + 1 }); return o })
+const unlinkedN = computed(() => Object.values(links.value).filter(l => !l.module_id).length)
 const inScope = computed(() => cases.value.filter(c => inModule(c.module) && (!terminal.value || c.terminal === terminal.value)))
 const stat = computed(() => ({ total: inScope.value.length, pending: inScope.value.filter(c => c.st === 'pending').length, approved: inScope.value.filter(c => c.st === 'approved').length, rejected: inScope.value.filter(c => c.st === 'rejected').length, draft: inScope.value.filter(c => c.st === 'draft').length }))
 const shown = computed(() => {
@@ -329,6 +333,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
           <div class="row">
             <select v-model="prio" class="select small"><option value="">全部优先级</option><option v-for="p in PRIORITIES" :key="p" :value="p">{{ p }}</option></select>
             <span class="tiny muted">{{ scope.module ? `模块：${scope.module}` : '模块树可筛选' }}</span>
+            <button v-if="canEdit && Object.keys(links).length" type="button" class="btn small ghost" title="一次指定多个文档模块归属的项目模块" @click="batchLink = true">批量指定归属<template v-if="unlinkedN">（{{ unlinkedN }} 个未归属）</template></button>
           </div>
           <div class="row wb-all">
             <label class="row"><input type="checkbox" :checked="allChecked" :indeterminate.prop="someChecked && !allChecked" :disabled="!shown.length" @change="toggleAll" /> 全选当前筛选的 {{ shown.length }} 条<span v-if="shown.length > pageCases.length" class="muted">（含其他页）</span></label>
@@ -406,6 +411,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
     <CaseNewDialog v-model="newOpen" :modules="modules" :busy="busy" @save="addCase" />
     <WbImportDialog v-model="importOpen" :tid="tid" @imported="imported" />
     <WbModuleLinkDialog v-model="linkDlg.open" :task-id="tid" :project="project" :module="linkDlg.module" :link="linkOf(linkDlg.module)" :count="cases.filter(c => c.module === linkDlg.module).length" unit="条用例" @saved="reload(true)" />
+    <WbModuleLinkBatchDialog v-model="batchLink" :task-id="tid" :project="project" :links="links" :counts="linkCounts" unit="条用例" :can-create="can('version.manage')" @saved="reload(true)" />
     <TgDialog v-model="batchOpen" title="批量维护" :ok="`应用到 ${checked.size} 条`" :busy="busy" :ok-disabled="!batch.value.trim()" @ok="batchMaintain(batch.action, batch.value.trim())">
       <TgField label="操作"><select v-model="batch.action" class="select" @change="batch.value = batch.action === 'set_priority' ? 'P1' : ''"><option value="set_priority">改优先级</option><option value="set_module">改模块</option><option value="set_keywords">替换标签</option><option value="add_keywords">追加标签</option></select></TgField>
       <TgField :label="batch.action === 'set_priority' ? '优先级' : batch.action === 'set_module' ? '模块名' : '标签（逗号或顿号分隔）'" required>

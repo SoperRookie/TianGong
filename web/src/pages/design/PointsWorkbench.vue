@@ -26,6 +26,7 @@ import PointCompare from './components/PointCompare.vue'
 import PointConfirmDialog from './components/PointConfirmDialog.vue'
 import { useReviewSession, nextPendingId, sourceText, DIMENSIONS, pointTerminal } from './components/WbSession'
 import WbModuleLinkDialog from './components/WbModuleLinkDialog.vue'
+import WbModuleLinkBatchDialog from './components/WbModuleLinkBatchDialog.vue'
 import { useModuleLinks, looseMatch, MATCH_TEXT } from './components/moduleLinks'
 
 const route = useRoute(), router = useRouter(), scope = useScopeStore(), auth = useAuthStore(), ui = useUiStore(), badge = useBadgeStore()
@@ -65,8 +66,11 @@ const q = ref(''), dim = ref('')
 
 /* ---------- 列表筛选 ---------- */
 /* 模块筛选：按文档模块归属的项目模块比（选上级模块连下级一起算；「未归属」= 没对上模块树的） */
-const { linkOf, inModule, writeCounts } = useModuleLinks(task, scope)
+const { links, linkOf, inModule, writeCounts } = useModuleLinks(task, scope)
 const linkDlg = ref({ open: false, module: '' })
+const batchLink = ref(false)
+const linkCounts = computed(() => { const o = {}; points.value.forEach(x => { o[x.module] = (o[x.module] || 0) + 1 }); return o })
+const unlinkedN = computed(() => Object.values(links.value).filter(l => !l.module_id).length)
 const inScope = computed(() => points.value.filter(p => inModule(p.module) && (!terminal.value || pointTerminal(p) === terminal.value)))
 const stat = computed(() => ({ total: inScope.value.length, pending: inScope.value.filter(p => p.status === 'pending').length, approved: inScope.value.filter(p => p.status === 'approved').length, rejected: inScope.value.filter(p => p.status === 'rejected').length, ai: inScope.value.filter(p => p.ai_review).length }))
 const shown = computed(() => {
@@ -354,6 +358,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
             <TgSeg v-model="terminal" :items="terminalTabs" />
             <span v-if="sharedInfo" class="tiny muted" title="PC 与 H5 相同的规则只保留一份，归「PC/H5 通用」；只有某一端才有的在 PC / H5 里，可按端各自审核、生成、导出">PC 与 H5 相同的 {{ sharedInfo.merged }} 条已合并为通用<template v-if="sharedInfo.pc_only || sharedInfo.h5_only">，按文字归到 PC 特有 {{ sharedInfo.pc_only }} 条 / H5 特有 {{ sharedInfo.h5_only }} 条</template></span>
             <select v-model="dim" class="select small"><option value="">全部维度</option><option v-for="d in [...new Set(points.map(p => p.dimension).filter(Boolean))]" :key="d" :value="d">{{ d }}</option></select>
+            <button v-if="canEdit && Object.keys(links).length" type="button" class="btn small ghost" title="一次指定多个文档模块归属的项目模块" @click="batchLink = true">批量指定归属<template v-if="unlinkedN">（{{ unlinkedN }} 个未归属）</template></button>
           </div>
           <div class="row wb-all">
             <label class="row"><input type="checkbox" :checked="allChecked" :indeterminate.prop="someChecked && !allChecked" :disabled="!shown.length" @change="toggleAll" /> 全选当前筛选的 {{ shown.length }} 条<span v-if="shown.length > pagePoints.length" class="muted">（含其他页）</span></label>
@@ -413,6 +418,7 @@ const KEYS = [['j', ''], ['k', '移动'], ['a', '通过'], ['r', '驳回'], ['e'
 
     <PointConfirmDialog v-model="confirmOpen" :task="task" :busy="busy" @confirm="confirmGenerate" />
     <WbModuleLinkDialog v-model="linkDlg.open" :task-id="tid" :project="project" :module="linkDlg.module" :link="linkOf(linkDlg.module)" :count="points.filter(p => p.module === linkDlg.module).length" unit="条测试点" @saved="reload(true)" />
+    <WbModuleLinkBatchDialog v-model="batchLink" :task-id="tid" :project="project" :links="links" :counts="linkCounts" unit="条测试点" :can-create="can('version.manage')" @saved="reload(true)" />
     <TgDialog v-model="aiAddOpen" title="AI 补充测试点" ok="让 AI 补充" :ok-disabled="!aiInstruction.trim()" @ok="aiAdd">
       <TgField label="补充要求" hint="AI 只生成满足要求的新增测试点，不改已有；与已有点高度相似的会跳过" required><textarea v-model="aiInstruction" class="field" rows="3" placeholder="如：补充网络切换与弱网场景" /></TgField>
     </TgDialog>
