@@ -422,7 +422,7 @@ def add_points(modules: list[dict], additions: list[dict], source: str, seq_floo
     added: list[dict] = []
     for item in additions:
         module = str(item.get("module", "")).strip() or "未分组"
-        if source != "manual":
+        if source not in ("manual", "import"):   # 人工录入 / 导入的模块名是人定的，不往相近的已有模块上并
             module = resolve_module(module, modules) or module
         text = str(item.get("point", "")).strip()
         if not text:

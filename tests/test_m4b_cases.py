@@ -64,26 +64,38 @@ async def test_Excel导入五步校验(client, tmp_path):
     ws.append(["TC-登录-003", "登录", "正常登录", "P2", "", "1. 重复标题", "1. z", "", ""])
     ws.append(["TC-登录-004", "", "缺模块缺预期", "P3", "", "1. 步骤", "", "", ""])
     ws.append(["TC-登录-005", "", "缺模块", "P3", "", "1. 步骤", "1. 结果", "", ""])
+    ws.append(["TC-登录-006", "登录", "优先级写错", "紧急", "", "1. 步骤", "1. 结果", "", ""])
     path = tmp_path / "导入.xlsx"; wb.save(path)
     with open(path, "rb") as fh:
         resp = await client.post(f"/api/v1/tasks/{tid}/cases/import/preview", files={"file": ("导入.xlsx", fh.read(), "application/octet-stream")})
     assert resp.status_code == 200, resp.text
     pv = resp.json()
-    assert pv["total"] == 5 and pv["errors"] == 2
+    assert pv["total"] == 6 and pv["errors"] == 1 and pv["duplicates"] == 2 and pv["as_points"] == 0
     rows = {r["row"]: r for r in pv["rows"]}
-    assert rows[1]["errors"] == []
-    assert "与任务内已有用例标题重复" in rows[2]["errors"]
-    assert any("与第 1 行标题重复" in e for e in rows[3]["errors"])
+    assert rows[1]["errors"] == [] and not rows[1]["dup"]
+    # 标题重复不再是错误：照常导入，标「需人工处理」
+    assert rows[2]["errors"] == [] and rows[2]["dup"] and any("与任务内已有用例标题重复" in w for w in rows[2]["warnings"])
+    assert rows[3]["errors"] == [] and rows[3]["dup"] and any("与第 1 行标题重复" in w for w in rows[3]["warnings"])
+    assert any("优先级" in e for e in rows[6]["errors"])
     assert rows[4]["errors"] == [] and any("无预期结果" in w for w in rows[4]["warnings"])  # 历史简化用例：缺预期只警告
     assert rows[5]["errors"] == [] and rows[5]["case"]["module"] == "未分组" and "缺少模块" in " ".join(rows[5]["warnings"])
     # 有错误行：不显式选择只导有效行则拒绝
     resp = await client.post(f"/api/v1/tasks/{tid}/cases/import/confirm", json={"token": pv["token"]})
-    assert resp.status_code == 400 and "2 行" in resp.json()["detail"]
+    assert resp.status_code == 400 and "1 行" in resp.json()["detail"]
     resp = await client.post(f"/api/v1/tasks/{tid}/cases/import/confirm", json={"token": pv["token"], "only_valid": True})
-    assert resp.status_code == 200 and resp.json()["imported"] == 3 and resp.json()["skipped"] == 2
+    assert resp.status_code == 200 and resp.json()["imported"] == 5 and resp.json()["skipped"] == 1 and resp.json()["duplicates"] == 2
     task = (await client.get(f"/api/v1/tasks/{tid}")).json()
     imported = [c for c in task["result"]["cases"] if c["source"] == "import"]
-    assert len(imported) == 3 and all(task["case_reviews"][c["uid"]]["status"] == "draft" for c in imported)
+    assert len(imported) == 5 and all(task["case_reviews"][c["uid"]]["status"] == "draft" for c in imported)
+    # 重复的两条各和原件配成一对，进「疑似重复」待人工处置
+    pairs = task["case_dup_pairs"]
+    assert len(pairs) == 2 and all(p["status"] == "open" and p["source"] == "import" and p["verdict"] == "重复" for p in pairs)
+    assert {(p["a_title"], p["b_title"]) for p in pairs} == {("已存在的用例", "已存在的用例"), ("正常登录", "正常登录")}
+    exist = next(p for p in pairs if p["a_title"] == "已存在的用例")
+    assert next(c for c in task["result"]["cases"] if c["uid"] == exist["a_uid"])["source"] == "manual"
+    # 人工确认都保留 → 这一对不再待处置
+    r = await client.post(f"/api/v1/tasks/{tid}/cases/dup-pairs/{exist['key']}", json={"action": "ignore", "note": "两条都要"})
+    assert r.status_code == 200 and [p["status"] for p in r.json()["case_dup_pairs"]].count("open") == 1
     blank = next(c for c in imported if c["title"] == "缺模块缺预期")
     assert blank["steps"][0]["action"] == "步骤" and blank["steps"][0]["expected"] == ""
     # 令牌一次性
@@ -144,12 +156,12 @@ async def test_Excel导入多文件合并预览(client, tmp_path):
     resp = await client.post(f"/api/v1/tasks/{tid}/cases/import/preview", files=files)
     assert resp.status_code == 200, resp.text
     pv = resp.json()
-    assert pv["files"] == ["登录.xlsx", "注册.xlsx"] and pv["total"] == 4 and pv["errors"] == 1
+    assert pv["files"] == ["登录.xlsx", "注册.xlsx"] and pv["total"] == 4 and pv["errors"] == 0 and pv["duplicates"] == 1
     rows = {(r["file"], r["row"]): r for r in pv["rows"]}
     assert rows[("登录.xlsx", 1)]["errors"] == [] and rows[("注册.xlsx", 1)]["errors"] == []
-    assert any("登录.xlsx 第 1 行标题重复" in e for e in rows[("注册.xlsx", 2)]["errors"])
-    resp = await client.post(f"/api/v1/tasks/{tid}/cases/import/confirm", json={"token": pv["token"], "only_valid": True})
-    assert resp.status_code == 200 and resp.json()["imported"] == 3 and resp.json()["skipped"] == 1
+    assert any("登录.xlsx 第 1 行标题重复" in w for w in rows[("注册.xlsx", 2)]["warnings"])
+    resp = await client.post(f"/api/v1/tasks/{tid}/cases/import/confirm", json={"token": pv["token"]})
+    assert resp.status_code == 200 and resp.json()["imported"] == 4 and resp.json()["skipped"] == 0 and resp.json()["duplicates"] == 1
     # 一个文件都没选 → 400
     assert (await client.post(f"/api/v1/tasks/{tid}/cases/import/preview")).status_code == 400
 
@@ -203,12 +215,12 @@ async def test_直接导入到项目_不用先建任务(client):
         '"用例编号","所属产品","所属模块","相关需求","用例标题","前置条件","步骤","预期","关键词","优先级","用例类型","适用阶段","用例状态"\n'
         '"1","商城(#1)","/登录/密码登录(#3)","","正确密码登录","已注册账号","1. 输入账号密码\n2. 点击登录","1. 输入框显示内容\n2. 跳转首页","登录","1","功能测试","功能测试阶段","正常"\n'
         '"2","商城(#1)","/登录(#2)","","错误密码登录","","1. 输入错误密码并登录","1. 提示密码错误","","3","功能测试","功能测试阶段","正常"\n'
-        '"3","商城(#1)","/登录(#2)","","缺步骤的用例","","","","","2","功能测试","功能测试阶段","正常"\n'
+        '"3","商城(#1)","/登录(#2)","","优先级写错","","1. 步骤","1. x","","高","功能测试","功能测试阶段","正常"\n'
     ).encode("utf-8-sig")
     resp = await client.post("/api/v1/projects/P/cases/import/preview", files={"files": ("禅道用例.csv", csv, "text/csv")})
     assert resp.status_code == 200, resp.text
     pv = resp.json()
-    assert pv["total"] == 3 and pv["errors"] == 1
+    assert pv["total"] == 3 and pv["errors"] == 1 and any("优先级" in e for e in pv["rows"][2]["errors"])
     first = pv["rows"][0]["case"]
     assert first["title"] == "正确密码登录" and first["priority"] == "P0" and first["precondition"] == "已注册账号"
     assert first["module"] == "登录/密码登录" and pv["rows"][1]["case"]["module"] == "登录"
@@ -343,3 +355,105 @@ async def test_新建模块路径可人工改(client):
     task = (await client.get(f"/api/v1/tasks/{r.json()['task_id']}")).json()
     mods = {c["title"]: c["module"] for c in task["result"]["cases"]}
     assert mods == {"切桌后玩法保持": "游戏/百家乐/经典极速百家乐", "没写模块": "游戏/其他"}
+
+
+def _xmind(path, root_children):
+    """最小的 XMind ZEN 文件：content.json 里一张画布。"""
+    import json
+    import zipfile
+
+    def topic(t):
+        title, kids = (t, []) if isinstance(t, str) else t
+        return {"title": title, **({"children": {"attached": [topic(k) for k in kids]}} if kids else {})}
+
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("content.json", json.dumps([{"rootTopic": topic(("用例", root_children))}], ensure_ascii=False))
+    return path.read_bytes()
+
+
+async def _wait_completed(client, tid):
+    import asyncio
+
+    for _ in range(200):
+        task = (await client.get(f"/api/v1/tasks/{tid}")).json()
+        if task["status"] == "completed":
+            return task
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"任务没有回到已完成：{task['status']} {task.get('error')}")
+
+
+async def test_脑图导入_没步骤的作为测试点由AI补齐_重复的需人工处理(client, tmp_path):
+    """脑图里只有标题的节点没有步骤：不再是错误行，作为测试点导入并交 AI 补齐成用例；标题重复的照常导入、标需人工处理。"""
+    from app.prompts import prompt_text
+    from tests.stubs import StubLLM, generator_reply, review_reply
+
+    old_llm = app.state.llm
+    await client.post("/api/v1/projects", json={"name": "P"})
+    data = _xmind(tmp_path / "历史用例.xmind", [
+        ("登录", ["正确密码登录", "错误密码提示", "正确密码登录"]),     # 三个只有标题的叶子，其中一个重复
+        ("充值", ["充值到账"]),
+    ])
+    pv = (await client.post("/api/v1/projects/P/cases/import/preview", files={"files": ("历史用例.xmind", data, "application/octet-stream")})).json()
+    assert pv["total"] == 4 and pv["errors"] == 0 and pv["as_points"] == 4 and pv["duplicates"] == 1 and pv["can_ai_fill"] is True
+    assert all(r["as_point"] and any("作为测试点导入" in w for w in r["warnings"]) for r in pv["rows"])
+    assert any("不自动补齐" in w for w in pv["rows"][2]["warnings"]) and not any("由 AI 补齐" in w for w in pv["rows"][2]["warnings"])
+    assert pv["rows"][2]["dup"] and any("与第 1 行标题重复" in w for w in pv["rows"][2]["warnings"])
+
+    class _LLM(StubLLM):   # 两个模块并行生成：按消息内容回，不靠调用顺序
+        async def chat(self, messages, model=None, **kw):
+            text = "\n".join(m["content"] for m in messages)
+            if messages[0]["content"].startswith(prompt_text("reviewer")[:60]):
+                reply = review_reply(True)
+            elif "充值到账" in text:
+                reply = generator_reply(make_case(case_id="TC-充值-001", module="充值", title="充值到账", point_ids=["TP004"]))
+            else:
+                reply = generator_reply(make_case(case_id="TC-登录-001", title="正确密码登录", point_ids=["TP001"]),
+                                        make_case(case_id="TC-登录-002", title="错误密码提示", point_ids=["TP002"]))
+            self.replies = [reply]
+            return await super().chat(messages, model=model, **kw)
+
+    app.state.llm = _LLM([])
+    resp = await client.post("/api/v1/projects/P/cases/import/confirm", json={"token": pv["token"]})
+    assert resp.status_code == 200, resp.text
+    r = resp.json()
+    assert r["imported"] == 0 and r["points_imported"] == 4 and r["ai_filling"] == 3 and r["duplicates"] == 1 and r["status"] == "queued"
+    task = await _wait_completed(client, r["task_id"])
+    assert not task["error"]
+    points = {p["tp_id"]: p for m in task["analysis"]["test_points"] for p in m["points"]}
+    assert [m["module"] for m in task["analysis"]["test_points"]] == ["登录", "充值"]
+    assert all(p["source"] == "import" for p in points.values())
+    # 不重复的三条：已通过并补齐成用例；重复的那条留在待审核、带警告、不自动生成
+    assert [points[t]["status"] for t in ("TP001", "TP002", "TP003", "TP004")] == ["approved", "approved", "pending", "approved"]
+    assert any("需人工处理" in w for w in points["TP003"]["warnings"]) and task["points_pending_generation"] == []
+    cases = task["result"]["cases"]
+    assert sorted(c["title"] for c in cases) == ["充值到账", "正确密码登录", "错误密码提示"]
+    assert all(c["source"] == "ai" and c["steps"][0]["expected"] and task["case_reviews"][c["uid"]]["status"] == "pending" for c in cases)
+    assert set(task["context"]["generated_tp_ids"]) == {"TP001", "TP002", "TP004"}
+    # 没有需求文档的用例集：生成时告诉模型按标题补全
+    assert all(any("没有需求文档" in m["content"] for m in c["messages"]) for c in app.state.llm.calls)
+    # 人工确认重复的那条要保留：审核通过后走原有的增量生成
+    tid = r["task_id"]
+    assert (await client.post(f"/api/v1/tasks/{tid}/points/review", json={"items": [{"tp_id": "TP003", "action": "approve"}]})).status_code == 200
+    assert (await client.get(f"/api/v1/tasks/{tid}")).json()["points_pending_generation"] == ["TP003"]
+    app.state.llm = old_llm
+
+
+async def test_导入_有步骤和没步骤混合_不让AI补齐时测试点留待审核(client):
+    tid = await _manual_task(client)
+    csv = ('"所属模块","用例标题","步骤","预期"\n'
+           '"登录","正常登录","1. 输入账号密码","1. 登录成功"\n'
+           '"登录","正常登录","","" \n'
+           '"登录","验证码过期","",""\n').encode("utf-8-sig")
+    pv = (await client.post(f"/api/v1/tasks/{tid}/cases/import/preview", files={"files": ("a.csv", csv, "text/csv")})).json()
+    assert pv["errors"] == 0 and pv["as_points"] == 2 and pv["duplicates"] == 1
+    # 同标题里有步骤的那条是原件，没步骤的那条算重复
+    assert not pv["rows"][0]["dup"] and pv["rows"][1]["dup"] and pv["rows"][1]["as_point"]
+    r = (await client.post(f"/api/v1/tasks/{tid}/cases/import/confirm", json={"token": pv["token"], "ai_fill": False})).json()
+    assert r["imported"] == 1 and r["points_imported"] == 2 and r["ai_filling"] == 0 and r["duplicates"] == 1 and r["status"] == "completed"
+    task = (await client.get(f"/api/v1/tasks/{tid}")).json()
+    pts = [p for m in task["analysis"]["test_points"] for p in m["points"]]
+    assert [p["point"] for p in pts] == ["正常登录", "验证码过期"] and all(p["status"] == "pending" for p in pts)
+    assert any("需人工处理" in w for w in pts[0]["warnings"]) and not any("需人工处理" in w for w in pts[1]["warnings"])
+    assert len(task["result"]["cases"]) == 1 and task["points_pending_generation"] == []
+    vers = (await client.get(f"/api/v1/tasks/{tid}/versions", params={"kind": "point", "entity_id": pts[1]["tp_id"]})).json()
+    assert vers["versions"][0]["source"] == "import"
