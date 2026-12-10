@@ -10141,6 +10141,58 @@ async def set_task_module_link(request: Request, task_id: str, body: ModuleLinkB
     return {"task_id": task_id, "module_links": _task_module_links(request, record)}
 
 
+class ModuleLinkBatchBody(BaseModel):
+    links: dict[str, str | None] = {}   # 文档模块名 → 项目模块 id；空串 = 不归属；null = 恢复自动对应
+    create: list[str] = []              # 这些文档模块按名称（去掉章节序号）在 create_under 下新建项目模块并归过去；已有同名的直接用
+    create_under: str = ""              # 新建在哪个端 / 模块下面
+
+
+@router.post("/api/v1/tasks/{task_id}/module-links/batch")
+async def set_task_module_links(request: Request, task_id: str, body: ModuleLinkBatchBody) -> dict:
+    """一次指定多个文档模块的归属（导入的用例常带十几个模块名）。先全部校验，有一个不合法就都不改。"""
+    from app.module_links import _NUMBERING_RE, set_link, task_module_names
+    from app.projects import ProjectError
+
+    record = _task(request, task_id, "point.edit" if _has_perm(request, "point.edit") else "case.edit")
+    project = (record.context or {}).get("project") or ""
+    names = task_module_names(record)
+    mstore = request.app.state.modules
+    links = {str(k).strip(): v for k, v in body.links.items()}
+    create = list(dict.fromkeys(str(x).strip() for x in body.create))
+    missing = [n for n in [*links, *create] if n not in names]
+    if missing:
+        raise HTTPException(status_code=404, detail=f"任务里没有这些模块: {'、'.join(missing[:5])}")
+    if not links and not create:
+        raise HTTPException(status_code=400, detail="没有要调整的模块")
+    for mid in {v for v in links.values() if v}:
+        node = mstore.get(mid)
+        if node is None or node.get("deleted_at") or node["project"] != project:
+            raise HTTPException(status_code=400, detail="归属的模块不在本项目的模块树里")
+        if node.get("kind") == "terminal":
+            raise HTTPException(status_code=400, detail="不能直接归到端上，请选端下面的模块")
+    created: list[str] = []
+    if create:
+        _require_project(request, project, "version.manage")   # 新建模块要有维护模块树的权限
+        parent = mstore.get(body.create_under) if body.create_under else None
+        if parent is None or parent.get("deleted_at") or parent["project"] != project:
+            raise HTTPException(status_code=400, detail="请选择新建在哪个端或模块下面")
+        children = {m["name"]: m["module_id"] for m in mstore.list(project) if m.get("parent_id") == parent["module_id"]}
+        for name in create:
+            bare = (_NUMBERING_RE.sub(r"\1", name).strip() or name).replace("/", "-")[:60].strip()
+            if bare not in children:
+                try:
+                    children[bare] = mstore.create(project, bare, parent_id=parent["module_id"], created_by=_operator(request))["module_id"]
+                except ProjectError as e:
+                    raise HTTPException(status_code=400, detail=f"新建模块「{bare}」失败：{e}")
+                created.append(bare)
+            links[name] = children[bare]
+    for name, mid in links.items():
+        set_link(record, name, mid)
+    request.app.state.tasks.save(record)
+    request.state.audit_detail = f"批量调整 {len(links)} 个模块的归属" + (f"，新建模块 {len(created)} 个" if created else "")
+    return {"task_id": task_id, "changed": len(links), "created": created, "module_links": _task_module_links(request, record)}
+
+
 # ---- 编辑占用提示（完整需求 11 章）：内存瞬态状态，重启即清（占用本就随会话失效）----
 
 _EDITING_TTL_SECONDS = 300
