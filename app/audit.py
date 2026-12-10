@@ -135,6 +135,7 @@ _RULES: list[tuple[str, re.Pattern, str, str]] = [(m, re.compile(p), k, a) for m
     ("POST", r"^/api/v1/tasks/(?P<target>[^/]+)/cases/batch$", "case", "批量维护用例"),
     ("POST", r"^/api/v1/tasks/(?P<target>[^/]+)/cases/hours$", "case", "填写用例工时"),
     ("POST", r"^/api/v1/tasks/(?P<target>[^/]+)/module-links$", "point", "调整模块归属"),
+    ("POST", r"^/api/v1/tasks/(?P<target>[^/]+)/module-links/batch$", "point", "批量调整模块归属"),
     ("POST", r"^/api/v1/tasks/(?P<target>[^/]+)/confirm$", "point", "确认测试点并生成"),
     ("POST", r"^/api/v1/tasks/(?P<target>[^/]+)/revise$", "ai", "对话修订"),
     ("POST", r"^/api/v1/tasks/(?P<target>[^/]+)/review$", "case", "用例评审"),

@@ -161,6 +161,24 @@ async def test_文档模块归属项目模块(client):
     r = await client.post(f"/api/v1/tasks/{task_id}/module-links", json={"module": "登录", "module_id": None})
     assert r.json()["module_links"]["登录"]["match"] == "exact"
 
+    # 批量指定：一次改多个；有一个不合法就都不改；按文档模块名新建到模块树并归过去（章节序号不带，已有同名的直接用）
+    batch = lambda body: client.post(f"/api/v1/tasks/{task_id}/module-links/batch", json=body)
+    assert (await batch({"links": {"2 下单页": login, "支付": h5}})).status_code == 400
+    assert (await client.get(f"/api/v1/tasks/{task_id}")).json()["module_links"]["2 下单页"]["module_id"] == order
+    assert (await batch({"links": {"没有": order}})).status_code == 404
+    assert (await batch({})).status_code == 400
+    r = await batch({"links": {"2 下单页": account, "支付": account}})
+    assert r.status_code == 200 and r.json()["changed"] == 2
+    assert {k: v["path"] for k, v in r.json()["module_links"].items()} == {"登录": "H5/账号/登录", "2 下单页": "H5/账号", "支付": "H5/账号"}
+    assert (await batch({"create": ["2 下单页"]})).status_code == 400            # 没说建在哪
+    r = await batch({"create": ["2 下单页", "登录"], "create_under": account, "links": {"支付": None}})
+    assert r.status_code == 200 and r.json()["created"] == ["下单页"], r.text
+    got = r.json()["module_links"]
+    assert got["2 下单页"]["path"] == "H5/账号/下单页" and got["2 下单页"]["match"] == "manual"
+    assert got["登录"] == {"module_id": login, "path": "H5/账号/登录", "match": "manual"} and got["支付"]["match"] == "none"
+    assert (await client.delete(f"/api/v1/projects/{project}/modules/{got['2 下单页']['module_id']}")).status_code == 200
+    await batch({"links": {"2 下单页": order, "登录": None}})
+
     await client.post(f"/api/v1/tasks/{task_id}/review",
                       json={"items": [{"case_id": c, "action": "accept"} for c in ("TC-登录-001", "TC-下单-001", "TC-支付-001")]})
     data = (await client.get("/api/v1/cases", params={"project": project})).json()

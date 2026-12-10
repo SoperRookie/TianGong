@@ -32,13 +32,21 @@ const toCreate = computed(() => groups.value.filter(g => moduleMap.value[g.key] 
 const cleanPath = v => String(v || '').split('/').map(x => x.trim()).filter(Boolean).join('/')
 const pathMissing = computed(() => toCreate.value.some(g => !cleanPath(newPaths.value[g.key])))
 function createAll() { for (const g of creatable.value) moduleMap.value[g.key] = NEW }
+/* 一键指定：把一批组（全部 / 未识别 / 把握不大）统一归到同一个项目模块，之后仍可逐组改 */
+const bulkScope = ref('all'), bulkTo = ref('__pick__')
+const LOOSE = ['parent', 'fuzzy', 'title']
+const bulkGroups = computed(() => groups.value.filter(g => bulkScope.value === 'all' || (bulkScope.value === 'none' ? g.match === 'none' : LOOSE.includes(g.match))))
+function applyBulk() {
+  if (bulkTo.value === '__pick__') return
+  for (const g of bulkGroups.value) moduleMap.value[g.key] = bulkTo.value === '__suggested__' ? (g.suggested || '') : bulkTo.value
+}
 const needCheck = computed(() => groups.value.filter(g => ['parent', 'fuzzy', 'title'].includes(g.match)).length)
 const moduleOf = r => { const t = moduleMap.value[r.group]; return t === NEW ? (cleanPath(newPaths.value[r.group]) || r.case.module) : (t || r.case.module) }
 const hasErrors = computed(() => (preview.value?.errors || 0) > 0)
 async function doPreview() {
   if (!ready.value) return
   busy.value = true; err.value = ''
-  try { const fd = new FormData(); files.value.forEach(f => fd.append('files', f)); preview.value = await api.upload(`${base.value}/cases/import/preview`, fd); onlyValid.value = false; moduleMap.value = Object.fromEntries((preview.value.module_groups || []).map(g => [g.key, g.suggested || ''])); newPaths.value = Object.fromEntries((preview.value.module_groups || []).map(g => [g.key, g.source || ''])) } catch (e) { err.value = e.message } finally { busy.value = false }
+  try { const fd = new FormData(); files.value.forEach(f => fd.append('files', f)); preview.value = await api.upload(`${base.value}/cases/import/preview`, fd); onlyValid.value = false; bulkScope.value = 'all'; bulkTo.value = '__pick__'; moduleMap.value = Object.fromEntries((preview.value.module_groups || []).map(g => [g.key, g.suggested || ''])); newPaths.value = Object.fromEntries((preview.value.module_groups || []).map(g => [g.key, g.source || ''])) } catch (e) { err.value = e.message } finally { busy.value = false }
 }
 async function confirm() {
   if (!preview.value) return doPreview()
@@ -68,6 +76,13 @@ const template = () => api.download('/api/v1/cases/import-template', '用例导�
           <button v-if="canCreate && creatable.length" type="button" class="btn small" @click="createAll">未识别的 {{ creatable.length }} 组一键建进模块树</button>
           <span v-else-if="!canCreate && creatable.length" class="tiny muted">有 {{ creatable.length }} 组未识别；建进模块树需要「维护版本与模块」权限</span>
           <span v-if="toCreate.length" class="tiny">将新建 {{ toCreate.length }} 组模块（已有的上级复用）</span>
+        </div>
+        <div v-if="projectModules.length && groups.length > 1" class="row mt small im-bulk">
+          <span>一键指定：把</span>
+          <select v-model="bulkScope" class="select small im-bulk-scope"><option value="all">全部 {{ groups.length }} 组</option><option value="none">未识别的 {{ groups.filter(g => g.match === 'none').length }} 组</option><option value="loose">把握不大的 {{ needCheck }} 组</option></select>
+          <span>归属到</span>
+          <select v-model="bulkTo" class="select small im-bulk-sel"><option value="__pick__" disabled>选择项目模块</option><option v-for="m in projectModules" :key="m" :value="m">{{ m }}</option><option value="">不归属，保留文件里的模块名</option><option value="__suggested__">恢复识别结果</option></select>
+          <button type="button" class="btn small primary" :disabled="bulkTo === '__pick__' || !bulkGroups.length" @click="applyBulk">应用到 {{ bulkGroups.length }} 组</button>
         </div>
         <div v-if="projectModules.length || canCreate" class="table-wrap im-groups">
           <table class="table dense">
@@ -106,6 +121,9 @@ const template = () => api.download('/api/v1/cases/import-template', '用例导�
 .im-groups { max-height: 28vh; overflow: auto; margin-top: 6px; }
 .im-titles { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .im-sel { width: 100%; }
+.im-bulk { flex-wrap: wrap; gap: 6px; }
+.im-bulk-scope { flex: none; width: auto; }
+.im-bulk-sel { flex: 1 1 200px; min-width: 0; max-width: 360px; }
 .im-path { margin-top: 4px; }
 .im-wrap { max-height: 40vh; overflow: auto; margin-top: 8px; }
 .im-bad td { background: #fdecee; }
