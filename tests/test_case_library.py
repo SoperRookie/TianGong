@@ -200,6 +200,28 @@ async def test_文档模块归属项目模块(client):
     assert by_id == {"TC-登录-001": "h5", "TC-支付-001": "h5", "TC-下单-001": "other"}
 
 
+async def test_导入的用例模块路径里带别的端的字样_仍归到路径所在的端(client):
+    """生产问题：项目有「游戏」「游戏管理后台」两个端，导入的用例归到「游戏/女团色碟/游戏后台」。模块名里有「游戏后台」，
+    端被猜成游戏管理后台，自动对应就只在那个端下面找、对不上，选了「游戏」端或它下面的模块后用例审核页是空的。
+    端是猜出来的任务，自动对应不能拿猜的端去限定范围。"""
+    project = "多端项目"
+    await client.post("/api/v1/projects", json={"name": project})
+
+    async def mod(name, parent=None, kind=None):
+        r = await client.post(f"/api/v1/projects/{project}/modules", json={"name": name, "parent_id": parent, "kind": kind})
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    game = await mod("游戏", kind="terminal")
+    await mod("游戏管理后台", kind="terminal")
+    series = await mod("女团色碟", game["module_id"])
+    back = await mod("游戏后台", series["module_id"])
+    task_id = await _task(client, make_case(case_id="TC-1", module="游戏/女团色碟/游戏后台", title="后台配置生效"), project=project)
+    t = (await client.get(f"/api/v1/tasks/{task_id}")).json()
+    assert t["module_links"]["游戏/女团色碟/游戏后台"] == {"module_id": back["module_id"], "path": "游戏/女团色碟/游戏后台", "match": "exact"}
+    assert list(t["case_terminals"].values()) == [game["terminal_key"]]
+
+
 def test_测试点的端跟随模块归属():
     from app.terminals import fill_link_terminals, module_terminals, terminal_of_module
 

@@ -70,10 +70,20 @@ def auto_link(name: str, terminal: str, tree: dict) -> tuple[str, str]:
 
 def task_module_names(record) -> dict[str, str]:
     """任务里出现的文档模块名 → 它的端（测试点分组的模块按组内测试点的多数端，只在用例里出现的按那些用例的多数端）。"""
-    from app.terminals import case_terminals, module_terminals
+    from app.terminals import _guessed, case_terminals, module_terminals
 
     points = (record.analysis or {}).get("test_points") or []
     out: dict[str, str] = {}
+    if _guessed(record.analysis):
+        # 端是按模块名关键词猜的任务（导入的用例 / 脑图、直接上传文档发起的）：猜的端不能拿来限定查找范围——
+        # 「游戏/女团色碟/游戏后台」会被猜成游戏管理后台，只在那个端下面找就对不上自己所在的「游戏」端。整棵树里找。
+        for entry in points:
+            if (name := str(entry.get("module") or "").strip()):
+                out.setdefault(name, "")
+        for c in (record.result or {}).get("cases") or []:
+            if (name := str(c.get("module") or "").strip()):
+                out.setdefault(name, "")
+        return out
     mod_terms = module_terminals(points, own=True)   # 按归属补上的端不参与，免得自己依赖自己
     for entry in points:
         name = str(entry.get("module") or "").strip()
