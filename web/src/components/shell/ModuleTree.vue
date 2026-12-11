@@ -2,7 +2,7 @@
 /* 左侧筛选：端（本项目的端——模块树第一层里标成端的节点；项目还没建端时退回系统内置的端）+ 模块树；筛选写入 scope.module / scope.moduleId / scope.terminal。
    选了某个端时模块树只显示这个端下面的模块；树里点端节点等于切换端筛选。
    树默认只展开到第一层（端），下面的模块点了才展开；选中的模块所在分支自动展开。
-   计数：页面写了 scope.moduleIdCounts（按归属的项目模块）时每个节点连下级一起算，并多出「未归属」一项；否则按 scope.moduleCounts（按模块名）。 */
+   计数：页面写了 scope.moduleIdCounts（按归属的项目模块）时每个节点连下级一起算，并多出「未归属」一项；否则按 scope.moduleCounts（按模块名）；页面写了 scope.moduleNodeCounts 时直接用它（每个节点已含下级）。 */
 import { computed, ref, watch } from 'vue'
 import { useScopeStore } from '@/stores/scope'
 import { TERMINALS } from '@/utils/terminals'
@@ -10,13 +10,14 @@ import { TgIcon } from '@/components/ui'
 const scope = useScopeStore()
 const expanded = ref(new Set())
 const byId = computed(() => scope.moduleIdCounts)
+const byNode = computed(() => scope.moduleNodeCounts)   // 每个节点的数量已含下级（按任务数）
 const counts = computed(() => scope.moduleCounts || {})
-const total = computed(() => Object.values(byId.value || counts.value).reduce((s, n) => s + n, 0))
-const hasCounts = computed(() => !!(byId.value || scope.moduleCounts))
-const unlinked = computed(() => (byId.value && byId.value['']) || 0)
+const total = computed(() => byNode.value ? byNode.value.total : Object.values(byId.value || counts.value).reduce((s, n) => s + n, 0))
+const hasCounts = computed(() => !!(byNode.value || byId.value || scope.moduleCounts))
+const unlinked = computed(() => byNode.value ? (byNode.value.unlinked || 0) : ((byId.value && byId.value['']) || 0))
 function toggle(id) { const s = new Set(expanded.value); s.has(id) ? s.delete(id) : s.add(id); expanded.value = s }
 const deep = n => (byId.value[n.module_id] || 0) + (n.children || []).reduce((s, c) => s + deep(c), 0)
-function cnt(n) { if (byId.value) return deep(n); if (!scope.moduleCounts) return null; const c = counts.value; return c[n.name] ?? c[n.path] ?? 0 }
+function cnt(n) { if (byNode.value) return byNode.value.byNode[n.module_id] || 0; if (byId.value) return deep(n); if (!scope.moduleCounts) return null; const c = counts.value; return c[n.name] ?? c[n.path] ?? 0 }
 const flat = computed(() => {
   const out = []
   const walk = (nodes, depth, hiddenParent) => (nodes || []).forEach(n => {
@@ -59,10 +60,10 @@ watch([() => scope.moduleId, () => scope.flatModules], ([id, list]) => {
     <div v-if="scope.project && !ends.length" class="muted tiny" style="padding:2px 14px 6px">本项目还没有建端，这里显示的是系统内置的端。</div>
     <div class="tree-group">模块</div>
     <button type="button" class="module-choice" :class="{ chosen: !scope.module }" @click="scope.setModule('')"><TgIcon name="folder" :size="14" /> 全部模块 <span v-if="hasCounts" class="cnt">{{ total }}</span></button>
-    <button v-if="unlinked || scope.moduleId === 'none'" type="button" class="module-choice" :class="{ chosen: scope.moduleId === 'none' }" title="模块名没对上项目模块树的测试点 / 用例；在审核页的分组标题上可以指定归属" @click="scope.moduleId === 'none' ? scope.setModule('') : scope.setModule('未归属', 'none')"><TgIcon name="folder" :size="14" /> 未归属 <span class="cnt">{{ unlinked }}</span></button>
+    <button v-if="unlinked || scope.moduleId === 'none'" type="button" class="module-choice" :class="{ chosen: scope.moduleId === 'none' }" title="没有对上项目模块树的条目：需求是没挂模块的；测试点 / 用例是模块名没对上，在审核页的分组标题上可以指定归属" @click="scope.moduleId === 'none' ? scope.setModule('') : scope.setModule('未归属', 'none')"><TgIcon name="folder" :size="14" /> 未归属 <span class="cnt">{{ unlinked }}</span></button>
     <div v-for="n in flat" :key="n.module_id" class="tree-item" :class="'l' + Math.min(n.depth + 1, 5)" :style="{ paddingLeft: (n.depth * 12) + 'px' }">
       <span class="tw" :title="n.has ? (expanded.has(n.module_id) ? '收起' : '展开') : ''" @click="n.has && toggle(n.module_id)">{{ n.has ? (expanded.has(n.module_id) ? '▾' : '▸') : '·' }}</span>
-      <button type="button" class="module-choice" :class="{ chosen: isChosen(n) }" :title="n.kind === 'terminal' ? `端：${n.name}` : n.path" @click="pick(n)">{{ n.name }}<span v-if="n.kind === 'terminal'" class="badge blue" style="margin-left:6px">端</span><span v-if="cnt(n) !== null && (n.kind !== 'terminal' || byId)" class="cnt">{{ cnt(n) }}</span></button>
+      <button type="button" class="module-choice" :class="{ chosen: isChosen(n) }" :title="n.kind === 'terminal' ? `端：${n.name}` : n.path" @click="pick(n)">{{ n.name }}<span v-if="n.kind === 'terminal'" class="badge blue" style="margin-left:6px">端</span><span v-if="cnt(n) !== null && (n.kind !== 'terminal' || byId || byNode)" class="cnt">{{ cnt(n) }}</span></button>
     </div>
     <div v-if="!flat.length" class="muted tiny" style="padding:8px 14px">{{ scope.terminal && ends.some(e => e.key === scope.terminal) ? '这个端下面还没有模块' : '项目还没有端和模块' }}，到「项目 › 模块与端」添加。</div>
     <div class="side-foot"><div class="pill"><TgIcon name="shield" :size="13" /> AI 生成内容必须人工审核</div>端与模块来自项目「模块与端」页（产品线 › 项目 › 端 › 模块，连端在内最多 5 级）；端与模块筛选只作用于需求、待确认事项、设计任务、测试点 / 用例与用例库。</div>

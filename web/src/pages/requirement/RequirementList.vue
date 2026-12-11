@@ -27,10 +27,11 @@ const more = ref(!!(q.source || q.creator || q.version))
 const selected = ref(new Set())
 const newOpen = ref(q.new === '1'), guideOpen = ref(false), guide = ref(null), mergeOpen = ref(false), designOpen = ref(false), editOpen = ref(false), editReq = ref(null)
 const versions = ref([])
-const moduleId = computed(() => scope.module ? (scope.flatModules.find(m => m.name === scope.module || m.path === scope.module)?.module_id || '') : '')
-const { data, loading, error, reload } = useLoad(() => api.get('/api/v1/requirements', { ...scope.query, status: status.value, keyword: kw.value, source_type: source.value, created_by: creator.value, version_id: version.value, module_id: moduleId.value, include_deleted: deleted.value ? 'true' : '', page: page.value, page_size: size.value }),
-  { deps: [() => scope.project, () => scope.line, status, kw, source, creator, version, deleted, page, size, moduleId] })
-watch([status, kw, source, creator, version, deleted, moduleId, () => scope.project], () => { page.value = 1 })
+// 左侧模块树选中的模块（含下级，后端算）；'none' = 没挂模块的需求
+const moduleId = computed(() => scope.moduleId || (scope.module ? (scope.flatModules.find(m => m.name === scope.module || m.path === scope.module)?.module_id || '') : ''))
+const { data, loading, error, reload } = useLoad(() => api.get('/api/v1/requirements', { ...scope.query, status: status.value, keyword: kw.value, source_type: source.value, created_by: creator.value, version_id: version.value, module_id: moduleId.value, terminal: scope.terminal || undefined, include_deleted: deleted.value ? 'true' : '', page: page.value, page_size: size.value }),
+  { deps: [() => scope.project, () => scope.line, status, kw, source, creator, version, deleted, page, size, moduleId, () => scope.terminal] })
+watch([status, kw, source, creator, version, deleted, moduleId, () => scope.terminal, () => scope.project], () => { page.value = 1 })
 watch([status, kw, source, creator, version, deleted, page, size], () => router.replace({ query: { ...route.query, status: status.value || undefined, kw: kw.value || undefined, source: source.value || undefined, creator: creator.value || undefined, version: version.value || undefined, deleted: deleted.value ? '1' : undefined, page: page.value > 1 ? page.value : undefined, size: size.value !== 20 ? size.value : undefined, new: undefined } }))
 // 外部改了 query（浏览器后退、工作台链接 ?status= / ?new=1）：同步到筛选状态
 watch(() => route.query, nq => {
@@ -43,20 +44,14 @@ watch(() => route.query, nq => {
   if (nq.new === '1') newOpen.value = true
 })
 watch(() => scope.project, async p => { versions.value = []; version.value = ''; if (p) { try { versions.value = (await api.get(`/api/v1/projects/${seg(p)}/versions`)).versions || [] } catch { /* 无权限 */ } } }, { immediate: true })
-/** 端筛选：按整理稿按端汇总里是否含该端（没有整理稿的需求不参与） */
-const rows = computed(() => {
-  let list = data.value?.requirements || []
-  if (scope.terminal) list = list.filter(r => (r.extraction?.terminal_summary?.terminals || []).some(t => t.key === scope.terminal))
-  return list
-})
+/* 端与模块筛选都在后端做（端：需求挂的模块在这个端下面，或整理稿按端汇总里有这个端；模块含下级），分页与总数才对得上 */
+const rows = computed(() => data.value?.requirements || [])
 watch(data, d => {
   if (!d) return
-  const counts = {}
-  d.requirements.forEach(r => { if (r.module_path) { const name = r.module_path.split('/').pop(); counts[name] = (counts[name] || 0) + 1; counts[r.module_path] = (counts[r.module_path] || 0) + 1 } })
-  scope.moduleCounts = counts
+  scope.moduleIdCounts = d.module_id_counts || null   // 左侧模块树：每个模块直接挂着的需求数，树上连下级一起算
   const alive = new Set(d.requirements.map(r => r.req_id)); selected.value = new Set([...selected.value].filter(x => alive.has(x)))
 })
-onBeforeUnmount(() => { scope.moduleCounts = null })
+onBeforeUnmount(() => { scope.moduleIdCounts = null; if (scope.moduleId === 'none') scope.setModule('') })
 const canEdit = computed(() => scope.project ? auth.can(scope.project, 'requirement.edit') : (auth.isAdmin || (auth.user?.projects || []).some(p => auth.can(p.project, 'requirement.edit'))))
 const statusItems = computed(() => REQ_STATUSES.map(([k, l]) => [k, l, k ? (data.value?.status_counts?.[k] || 0) : undefined]))
 const filtering = computed(() => status.value || kw.value || source.value || creator.value || version.value || scope.module || scope.terminal)
@@ -142,7 +137,7 @@ const headMenu = computed(() => [
         <select v-if="versions.length" v-model="version" class="select"><option value="">全部版本</option><option v-for="v in versions" :key="v.version_id" :value="v.version_id">{{ v.name }}</option></select>
       </template>
       <span class="grow" />
-      <span class="small muted">共 {{ data?.total ?? 0 }} 条<template v-if="scope.terminal"> · 端筛选后 {{ rows.length }} 条</template><template v-if="deleted"> · 含回收站</template><a v-if="filtering" class="link" style="margin-left:8px" @click="clearFilters">清除筛选</a></span>
+      <span class="small muted">共 {{ data?.total ?? 0 }} 条<template v-if="deleted"> · 含回收站</template><a v-if="filtering" class="link" style="margin-left:8px" @click="clearFilters">清除筛选</a></span>
     </div>
     <TgTable :cols="cols" :rows="rows" row-key="req_id" :loading="loading" clickable selectable v-model:selected="selected" :empty="filtering ? '没有符合筛选条件的需求' : '暂无需求'" :empty-hint="canEdit && !filtering ? '点击「录入需求」粘贴原文或上传文件' : ''" @row-click="r => open(r)">
       <template #cell-title="{ row }">

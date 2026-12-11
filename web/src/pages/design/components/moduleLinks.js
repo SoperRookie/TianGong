@@ -17,7 +17,41 @@ export function wantedIds(scope) {
   if (node) walk(node)
   return ids
 }
+/** 模块所在的端的 key（一路往上找到端节点）；不在任何端下面返回空串 */
+export function terminalOfModule(scope, id) {
+  const map = new Map(scope.flatModules.map(n => [n.module_id, n]))
+  const seen = new Set()
+  for (let cur = map.get(id); cur && !seen.has(cur.module_id); cur = map.get(cur.parent_id)) {
+    if (cur.kind === 'terminal') return cur.terminal_key || cur.name
+    seen.add(cur.module_id)
+  }
+  return ''
+}
 export function idMatch(moduleId, wanted) { return !wanted || (wanted === 'none' ? !moduleId : wanted.has(moduleId)) }
+
+/* ---- 任务列表（设计任务页、审核页的任务选择列表）：任务列表接口每个任务带 module_ids / unlinked / terminals ---- */
+/** 任务在不在左侧选中的端 / 模块里 */
+export function taskInScope(t, scope) {
+  if (scope.terminal && !(t.terminals || []).includes(scope.terminal)) return false
+  const wanted = wantedIds(scope)
+  return !wanted || (wanted === 'none' ? !!t.unlinked : (t.module_ids || []).some(id => wanted.has(id)))
+}
+/** 按任务数给模块树计数：一个任务落在哪些模块上，这些模块和它们的各级上级（含端）各记一次——上级的数量是「它下面有几个任务」，
+    不是下级数量相加（一个任务常常跨几个模块）。写进 scope.moduleNodeCounts。 */
+export function taskNodeCounts(list, scope) {
+  const parent = new Map(scope.flatModules.map(n => [n.module_id, n.parent_id]))
+  const byNode = {}
+  let total = 0, unlinked = 0
+  for (const t of list) {
+    if (scope.terminal && !(t.terminals || []).includes(scope.terminal)) continue
+    total++
+    if (t.unlinked) unlinked++
+    const hit = new Set()
+    for (const id of t.module_ids || []) for (let cur = id; cur && !hit.has(cur); cur = parent.get(cur)) hit.add(cur)
+    for (const id of hit) byNode[id] = (byNode[id] || 0) + 1
+  }
+  return { byNode, total, unlinked }
+}
 
 /** 审核工作台用：task 为任务详情的 ref。离开页面时清掉树上的计数，「未归属」这个只在本类页面有意义的筛选也一并清掉。 */
 export function useModuleLinks(task, scope) {

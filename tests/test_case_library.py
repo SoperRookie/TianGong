@@ -220,6 +220,9 @@ async def test_导入的用例模块路径里带别的端的字样_仍归到路�
     t = (await client.get(f"/api/v1/tasks/{task_id}")).json()
     assert t["module_links"]["游戏/女团色碟/游戏后台"] == {"module_id": back["module_id"], "path": "游戏/女团色碟/游戏后台", "match": "exact"}
     assert list(t["case_terminals"].values()) == [game["terminal_key"]]
+    # 设计任务列表带每个任务归属的模块与端，左侧模块树按它筛选与计数
+    row = next(x for x in (await client.get("/api/v1/tasks", params={"project": project})).json()["tasks"] if x["task_id"] == task_id)
+    assert row["module_ids"] == [back["module_id"]] and row["unlinked"] is False and row["terminals"] == [game["terminal_key"]]
 
 
 def test_测试点的端跟随模块归属():
