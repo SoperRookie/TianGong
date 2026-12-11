@@ -2,8 +2,10 @@
 /* 表格导入五步：选文件（Excel / CSV / XMind / 禅道导出，可多选）→ 上传解析 → 预览逐行校验 → 确认导入（有错误行须显式只导有效行）。
    传 tid 时导入到该任务；不传时直接导入到项目，确认时自动新建一个用例集承接（历史用例迁移不用先建任务）。
    两种行不算错误：没有操作步骤的（脑图里只有标题的节点）作为测试点导入，默认交 AI 补齐成用例；标题重复的照常导入，导入后标「需人工处理」。
+   选了 XMind 时可改用「AI 整理成测试点」：各人画法不一的脑图不按固定层级解析，交模型整理成模块 + 测试点（后台进行，这里轮询进度），
+   确认后落到测试点审核页，审核通过再生成用例（也可勾选整理后直接生成）。
    预览时后端按文件里的模块名（没写模块的按标题）识别归属的项目模块，这里列出来逐组确认或改选，确认导入时一并提交。 */
-import { ref, watch, computed } from 'vue'
+import { ref, watch, computed, onBeforeUnmount } from 'vue'
 import { api, seg } from '@/api/client'
 import { useScopeStore } from '@/stores/scope'
 import { useAuthStore } from '@/stores/auth'
@@ -17,12 +19,35 @@ const projects = computed(() => scope.projects.filter(p => p.status !== 'archive
 const base = computed(() => props.tid ? `/api/v1/tasks/${props.tid}` : `/api/v1/projects/${seg(project.value)}`)
 const ready = computed(() => files.value.length > 0 && (!!props.tid || !!project.value))
 const defaultTitle = () => (files.value[0]?.name || '').replace(/\.[^.]+$/, '').slice(0, 80)
-function pick(e) { files.value = [...e.target.files]; preview.value = null; if (!props.tid && !title.value.trim()) title.value = defaultTitle() }
+function pick(e) { files.value = [...e.target.files]; preview.value = null; stopPoll(); if (!hasXmind.value) mode.value = 'cases'; if (!props.tid && !title.value.trim()) title.value = defaultTitle() }
 const files = ref([]), preview = ref(null), busy = ref(false), onlyValid = ref(false), err = ref(''), aiFill = ref(true)
+/* 导入方式：cases 按固定层级 / 列头解析成用例；points 把 XMind 交 AI 整理成测试点（格式不统一的脑图） */
+const mode = ref('cases'), organizing = ref(null)   // organizing：{ done, total, file, round }，整理中才有
+const hasXmind = computed(() => files.value.some(f => /\.xmind$/i.test(f.name)))
+const byAi = computed(() => mode.value === 'points' && hasXmind.value)
+const organized = computed(() => preview.value?.organized || [])
+let pollTimer = null
+function stopPoll() { clearTimeout(pollTimer); pollTimer = null; organizing.value = null }
+onBeforeUnmount(stopPoll)
+watch(mode, v => { preview.value = null; stopPoll(); aiFill.value = v !== 'points' })
+function setPreview(p) {
+  preview.value = p; onlyValid.value = false; bulkScope.value = 'all'; bulkTo.value = '__pick__'
+  moduleMap.value = Object.fromEntries((p.module_groups || []).map(g => [g.key, g.suggested || '']))
+  newPaths.value = Object.fromEntries((p.module_groups || []).map(g => [g.key, g.source || '']))
+}
+function poll(token) {
+  pollTimer = setTimeout(async () => {
+    try {
+      const r = await api.get(`/api/v1/cases/import/preview/${token}`)
+      if (!pollTimer) return   // 期间换了文件 / 关了对话框
+      if (r.organizing) { organizing.value = r.progress || {}; poll(token) } else { stopPoll(); busy.value = false; setPreview(r) }
+    } catch (e) { stopPoll(); busy.value = false; err.value = e.message }
+  }, 1500)
+}
 const asPoints = computed(() => preview.value?.as_points || 0), dupN = computed(() => preview.value?.duplicates || 0)
-const okLabel = computed(() => { const p = preview.value; if (!p) return '上传并预览'; const n = p.total - p.errors, c = n - asPoints.value; return (hasErrors.value ? '只导入无错误的 ' : '导入 ') + (asPoints.value ? `${c} 条用例 + ${asPoints.value} 条测试点` : `${n} 行`) })
-watch(() => props.modelValue, v => { if (v) { files.value = []; preview.value = null; onlyValid.value = false; aiFill.value = true; err.value = ''; title.value = ''; project.value = scope.project || projects.value[0]?.project || '' } })
-watch(project, () => { preview.value = null })
+const okLabel = computed(() => { const p = preview.value; if (!p) return byAi.value ? '上传并交 AI 整理' : '上传并预览'; const n = p.total - p.errors, c = n - asPoints.value; return (hasErrors.value ? '只导入无错误的 ' : '导入 ') + (asPoints.value ? `${c} 条用例 + ${asPoints.value} 条测试点` : `${n} 行`) })
+watch(() => props.modelValue, v => { stopPoll(); busy.value = false; if (v) { mode.value = 'cases'; files.value = []; preview.value = null; onlyValid.value = false; aiFill.value = true; err.value = ''; title.value = ''; project.value = scope.project || projects.value[0]?.project || '' } })
+watch(project, () => { preview.value = null; stopPoll() })
 const moduleMap = ref({})   // 分组键 → 归属的项目模块路径（空串 = 保留文件里的模块名）
 const MATCH = { exact: ['路径一致', 'green'], name: ['名称一致', 'green'], parent: ['只对上上级模块', 'orange'], fuzzy: ['名称相近', 'orange'], title: ['按标题识别', 'orange'], none: ['未识别', 'gray'] }
 const groups = computed(() => preview.value?.module_groups || [])
@@ -49,7 +74,13 @@ const hasErrors = computed(() => (preview.value?.errors || 0) > 0)
 async function doPreview() {
   if (!ready.value) return
   busy.value = true; err.value = ''
-  try { const fd = new FormData(); files.value.forEach(f => fd.append('files', f)); preview.value = await api.upload(`${base.value}/cases/import/preview`, fd); onlyValid.value = false; bulkScope.value = 'all'; bulkTo.value = '__pick__'; moduleMap.value = Object.fromEntries((preview.value.module_groups || []).map(g => [g.key, g.suggested || ''])); newPaths.value = Object.fromEntries((preview.value.module_groups || []).map(g => [g.key, g.source || ''])) } catch (e) { err.value = e.message } finally { busy.value = false }
+  try {
+    const fd = new FormData(); files.value.forEach(f => fd.append('files', f)); fd.append('mode', byAi.value ? 'points' : 'cases')
+    const r = await api.upload(`${base.value}/cases/import/preview`, fd)
+    if (r.organizing) { organizing.value = r.progress || {}; poll(r.token); return }   // 后台整理中：busy 保持，轮询到出结果
+    setPreview(r)
+  } catch (e) { err.value = e.message }
+  busy.value = false
 }
 async function confirm() {
   if (!preview.value) return doPreview()
@@ -71,10 +102,24 @@ const template = () => api.download('/api/v1/cases/import-template', '用例导�
       <span class="link tiny" @click="template">下载导入模板</span>
       <span class="tiny muted">Excel / CSV / XMind / 禅道导出；{{ tid ? '' : '确认后自动新建一个用例集；' }}导入的用例为草稿，提交评审后进入待审核；没写步骤的作为测试点导入由 AI 补齐，标题重复的导入后需人工处理</span>
     </div>
+    <div v-if="hasXmind" class="row mt small im-mode">
+      <b>脑图怎么导</b>
+      <label class="row tiny"><input type="radio" value="cases" v-model="mode" :disabled="busy" /> 按团队模板的层级解析（模块 › 用例 › 步骤 › 预期）</label>
+      <label class="row tiny"><input type="radio" value="points" v-model="mode" :disabled="busy" /> AI 整理成测试点（各人画法不一、层级对不上模板的脑图用这个）</label>
+    </div>
+    <div v-if="byAi && !preview && !organizing" class="information mt small"><span>AI 通读整张脑图，忠实整理成「模块 + 测试点」（不增不减，原文里的前置 / 步骤 / 预期带在测试点上），程序再核对每个节点都有去向，AI 漏掉的按原文补入。确认后测试点进入测试点审核页，审核通过再生成用例。脑图大时整理要一两分钟。</span></div>
+    <div v-if="organizing" class="information mt small"><span class="spinner" /><span>AI 正在整理{{ organizing.file ? `「${organizing.file}」` : '' }}：{{ organizing.round === 2 ? '补整理第一遍没覆盖到的节点，' : '' }}{{ organizing.total ? `已完成 ${organizing.done} / ${organizing.total} 块` : '准备中' }}……可以等它跑完，关掉对话框则放弃这次整理。</span></div>
     <div v-if="err" class="err-box mt">{{ err }}</div>
     <template v-if="preview">
       <div class="row mt small"><b>{{ preview.filename }}</b> · 共 {{ preview.total }} 行 · 错误 {{ preview.errors }} · 警告 {{ preview.warnings }}<label v-if="hasErrors" class="row tiny"><input type="checkbox" v-model="onlyValid" /> 只导入无错误行</label></div>
-      <div v-if="asPoints" class="information mt small"><div>
+      <div v-for="o in organized" :key="o.file" class="information mt small"><div>
+        <b>{{ o.file }}</b>：脑图 {{ o.nodes }} 个节点（叶子 {{ o.leaves }} 个）→ 整理出 <b>{{ o.points }} 条测试点</b>
+        <template v-if="o.fallback">，其中 {{ o.fallback }} 条 AI 没整理到、按原文补入（下表橙色标记，请核对）</template>
+        <template v-if="o.skipped">；{{ o.skipped }} 个节点不是测试内容没有导入：<span class="muted">{{ o.skipped_nodes.map(x => x.title + (x.reason ? `（${x.reason}）` : '')).join('、') }}</span></template>
+        <template v-if="o.failed_chunks">；{{ o.failed_chunks }} 块模型调用失败，这部分按原文补入</template>
+        <label v-if="preview.can_ai_fill" class="row tiny im-fill"><input type="checkbox" v-model="aiFill" /> 导入后直接生成用例，跳过测试点审核（不勾：测试点先进测试点审核页，审核通过后再生成）</label>
+      </div></div>
+      <div v-if="asPoints && !organized.length" class="information mt small"><div>
         <b>{{ asPoints }} 行没有操作步骤</b>（脑图里只有标题的节点常见）：作为测试点导入。
         <label v-if="preview.can_ai_fill" class="row tiny im-fill"><input type="checkbox" v-model="aiFill" /> 导入后立即由 AI 补齐步骤与预期，生成的用例进入待审（生成期间任务显示「生成中」，完成后自动回到已完成）</label>
         <span v-else class="tiny muted">你的角色没有「用例 AI 操作」权限，测试点留在测试点审核页待审核，由有权限的人审核通过后生成用例。</span>
@@ -117,7 +162,7 @@ const template = () => api.download('/api/v1/cases/import-template', '用例导�
         <table class="table dense">
           <thead><tr><th style="width:50px">行</th><th>标题</th><th style="width:140px">模块</th><th style="width:60px">优先级</th><th style="width:64px">步骤</th><th>校验</th></tr></thead>
           <tbody>
-            <tr v-for="r in preview.rows" :key="r.file + r.row" :class="{ 'im-bad': r.errors.length }"><td>{{ r.row }}</td><td>{{ r.case.title }}</td><td>{{ moduleOf(r) }}</td><td>{{ r.case.priority }}</td><td><span v-if="r.as_point" class="badge blue">测试点</span><template v-else>{{ (r.case.steps || []).length }}</template></td><td><span v-for="e in r.errors" :key="e" class="badge red im-b">{{ e }}</span><span v-for="w in r.warnings" :key="w" class="badge orange im-b">{{ w }}</span><span v-if="!r.errors.length && !r.warnings.length" class="badge green">通过</span></td></tr>
+            <tr v-for="r in preview.rows" :key="r.file + r.row" :class="{ 'im-bad': r.errors.length }"><td>{{ r.row }}</td><td>{{ r.case.title }}<div v-if="r.detail" class="tiny muted im-detail" :title="r.detail">{{ r.detail }}</div></td><td>{{ moduleOf(r) }}</td><td>{{ r.case.priority }}</td><td><span v-if="r.as_point" class="badge blue">测试点</span><template v-else>{{ (r.case.steps || []).length }}</template></td><td><span v-for="e in r.errors" :key="e" class="badge red im-b">{{ e }}</span><span v-for="w in r.warnings" :key="w" class="badge orange im-b">{{ w }}</span><span v-if="!r.errors.length && !r.warnings.length" class="badge green">通过</span></td></tr>
           </tbody>
         </table>
         <TgEmpty v-if="!preview.rows.length" title="文件里没有解析到用例" />
@@ -139,4 +184,7 @@ const template = () => api.download('/api/v1/cases/import-template', '用例导�
 .im-bad td { background: #fdecee; }
 .im-b { margin: 0 4px 2px 0; }
 .im-fill { margin-top: 4px; gap: 6px; }
+.im-mode { flex-wrap: wrap; gap: 6px 14px; }
+.im-mode label { gap: 5px; }
+.im-detail { white-space: pre-line; max-height: 3.2em; overflow: hidden; }
 </style>

@@ -200,7 +200,7 @@ async function saveProject() {
 }
 function onCreated(r) { afterWrite(); router.push({ name: 'design-detail', params: { id: r.task_id } }) }
 function onManualCreated(r) { afterWrite(); ui.toast('已创建人工用例集，可在用例审核页新增或导入用例'); router.push({ name: 'cases', params: { tid: r.task_id } }) }
-function onImported(r) { afterWrite(); ui.toast(`已导入 ${r.imported} 条到「${r.title}」` + (r.points_imported ? `，${r.points_imported} 条没有步骤的作为测试点导入` + (r.ai_filling ? '（AI 正在补齐）' : '') : '') + (r.duplicates ? `，${r.duplicates} 条标题重复需人工处理` : '') + (r.skipped ? `，跳过 ${r.skipped} 行` : ''), r.skipped || r.duplicates ? 'warn' : 'ok'); router.push({ name: 'cases', params: { tid: r.task_id } }) }
+function onImported(r) { afterWrite(); ui.toast(`已导入 ${r.imported} 条到「${r.title}」` + (r.points_imported ? `，${r.points_imported} 条没有步骤的作为测试点导入` + (r.ai_filling ? '（AI 正在补齐）' : '') : '') + (r.duplicates ? `，${r.duplicates} 条标题重复需人工处理` : '') + (r.skipped ? `，跳过 ${r.skipped} 行` : ''), r.skipped || r.duplicates ? 'warn' : 'ok'); router.push({ name: r.points_imported && !r.imported && !r.ai_filling ? 'points' : 'cases', params: { tid: r.task_id } }) }
 function rowMenu(t) {
   const items = []
   if (t.deleted_at) return [{ label: '恢复任务', action: () => restore(t) }]

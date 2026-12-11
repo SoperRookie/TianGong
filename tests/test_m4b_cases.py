@@ -457,3 +457,154 @@ async def test_导入_有步骤和没步骤混合_不让AI补齐时测试点留�
     assert len(task["result"]["cases"]) == 1 and task["points_pending_generation"] == []
     vers = (await client.get(f"/api/v1/tasks/{tid}/versions", params={"kind": "point", "entity_id": pts[1]["tp_id"]})).json()
     assert vers["versions"][0]["source"] == "import"
+
+
+def _n(title, kids=(), **extra):
+    return (title, list(kids), extra)
+
+
+def _xmind_rich(path, root_children):
+    import json
+    import zipfile
+
+    def topic(t):
+        title, kids, extra = (t, [], {}) if isinstance(t, str) else t
+        return {"title": title, **extra, **({"children": {"attached": [topic(k) for k in kids]}} if kids else {})}
+
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("content.json", json.dumps([{"rootTopic": topic(_n("回归用例", root_children))}], ensure_ascii=False))
+    return path.read_bytes()
+
+
+async def test_脑图AI整理成测试点_每个节点有去向_审核后再生成(client, tmp_path):
+    """格式不统一的脑图：不按固定层级解析，交模型整理成测试点；模型漏掉的节点重送一次，仍没有去向的按原文补入。"""
+    import asyncio
+    import json
+
+    from tests.stubs import StubLLM
+
+    old_llm = app.state.llm
+    await client.post("/api/v1/projects", json={"name": "P"})
+    # 编号按先序：n1 回归用例 / n2 登录 / n3 用例A / n4 步骤 / n5 预期 / n6 密码错误提示 / n7 充值 / n8 前置 / n9 检查点1 / n10 检查点2 / n11 版本记录
+    data = _xmind_rich(tmp_path / "乱.xmind", [
+        _n("登录", [_n("正确密码登录", [_n("输入账号密码点登录", ["进入首页"])], labels=["P0"]), "密码错误提示"]),
+        _n("充值", ["前置：已登录", "充值到账", "低于限额提示"]),
+        "版本记录 v1",
+    ])
+
+    class _LLM(StubLLM):
+        async def chat(self, messages, model=None, **kw):
+            user = messages[-1]["content"]
+            if "[n2]" in user:    # 第一轮：整份一块；故意漏掉 n6（密码错误提示）与 n10（低于限额提示），并夹带一条脑图里没有的
+                reply = {"points": [
+                    {"module": "登录", "point": "正确密码登录", "detail": "步骤：1. 输入账号密码点登录\n预期：进入首页", "priority": "P0", "nodes": ["n3", "n4", "n5"]},
+                    {"module": "充值", "point": "充值到账", "detail": "前置：已登录", "priority": "", "nodes": ["n9", "n8"]},
+                    {"module": "充值", "point": "模型自己编的场景", "detail": "", "nodes": ["n99"]},
+                ], "skipped": [{"node": "n11", "reason": "版本记录"}]}
+            elif "[n6]" in user:  # 第二轮：漏掉的单独再送，这次整理出 n6
+                reply = {"points": [{"module": "登录", "point": "密码错误时提示", "detail": "", "nodes": ["n6"]}], "skipped": []}
+            else:                 # n10 第二轮仍没整理 → 按原文补入
+                reply = {"points": [], "skipped": []}
+            self.replies = [json.dumps(reply, ensure_ascii=False)]
+            return await super().chat(messages, model=model, **kw)
+
+    app.state.llm = _LLM([])
+    files = {"files": ("乱.xmind", data, "application/octet-stream")}
+    r = await client.post("/api/v1/projects/P/cases/import/preview", files=files, data={"mode": "points"})
+    assert r.status_code == 200, r.text
+    assert r.json()["organizing"] is True
+    token = r.json()["token"]
+    # 还在整理时确认 → 409（桩模型很快，可能已经整理完，所以只在仍在整理时断言）
+    for _ in range(200):
+        pv = (await client.get(f"/api/v1/cases/import/preview/{token}")).json()
+        if not pv.get("organizing"):
+            break
+        await asyncio.sleep(0.02)
+    assert pv["total"] == 4 and pv["errors"] == 0 and pv["as_points"] == 4
+    assert [(x["case"]["module"], x["case"]["title"]) for x in pv["rows"]] == [
+        ("登录", "正确密码登录"), ("登录", "密码错误时提示"), ("充值", "充值到账"), ("充值", "低于限额提示")]
+    assert pv["rows"][0]["case"]["priority"] == "P0" and "进入首页" in pv["rows"][0]["detail"]
+    assert any("按脑图原文补入" in w for w in pv["rows"][3]["warnings"]) and not pv["rows"][0]["warnings"]
+    st = pv["organized"][0]
+    assert st["nodes"] == 10 and st["points"] == 4 and st["fallback"] == 1 and st["skipped"] == 1 and st["skipped_nodes"][0]["title"] == "版本记录 v1"
+    # 确认：不立即生成 → 测试点待审核，脑图原文带在依据里
+    r = (await client.post("/api/v1/projects/P/cases/import/confirm", json={"token": token, "ai_fill": False})).json()
+    assert r["imported"] == 0 and r["points_imported"] == 4 and r["ai_filling"] == 0 and r["status"] == "completed"
+    task = (await client.get(f"/api/v1/tasks/{r['task_id']}")).json()
+    pts = [p for m in task["analysis"]["test_points"] for p in m["points"]]
+    assert all(p["status"] == "pending" and p["source"] == "import" for p in pts)
+    assert "脑图原文" in pts[0]["basis"] and "进入首页" in pts[0]["basis"] and "优先级 P0" in pts[0]["basis"]
+    assert "优先级" not in pts[2]["basis"]   # 脑图没标优先级的不写
+    assert pts[0]["priority"] == "P0" and "priority" not in pts[2]
+    # 审核通过后生成：脑图里标了优先级的，用例沿用它（模型给的 P2 不算）；没标的用模型给的
+    tid = r["task_id"]
+    await client.post(f"/api/v1/tasks/{tid}/points/review", json={"items": [{"tp_id": pts[0]["tp_id"], "action": "approve"}, {"tp_id": pts[2]["tp_id"], "action": "approve"}]})
+    from tests.stubs import generator_reply, review_reply
+
+    class _Gen(StubLLM):
+        async def chat(self, messages, model=None, **kw):
+            from app.prompts import prompt_text
+            text = messages[-1]["content"]
+            if messages[0]["content"].startswith(prompt_text("reviewer")[:60]):
+                reply = review_reply(True)
+            elif "充值到账" in text:
+                reply = generator_reply(make_case(case_id="TC-充值-001", module="充值", title="充值到账", priority="P2", point_ids=[pts[2]["tp_id"]]))
+            else:
+                reply = generator_reply(make_case(case_id="TC-登录-001", module="登录", title="正确密码登录", priority="P2", point_ids=[pts[0]["tp_id"]]))
+            self.replies = [reply]
+            return await super().chat(messages, model=model, **kw)
+
+    app.state.llm = _Gen([])
+    assert (await client.post(f"/api/v1/tasks/{tid}/confirm", json={})).status_code == 200
+    cases = {c["title"]: c for c in (await client.get(f"/api/v1/tasks/{tid}")).json()["result"]["cases"]}
+    assert cases["正确密码登录"]["priority"] == "P0" and cases["充值到账"]["priority"] == "P2"
+    # 没有「用例 AI 操作」以外的问题：别人取不到预览、过期的 404
+    assert (await client.get("/api/v1/cases/import/preview/不存在")).status_code == 404
+    # mode 不合法 400；普通方式不受影响（同一份脑图按固定层级解析）
+    assert (await client.post("/api/v1/projects/P/cases/import/preview", files=files, data={"mode": "x"})).status_code == 400
+    pv2 = (await client.post("/api/v1/projects/P/cases/import/preview", files=files)).json()
+    assert "organizing" not in pv2 and pv2["total"] >= 4
+    app.state.llm = old_llm
+
+
+async def test_脑图整理_模型不可用时预览报错(client, tmp_path):
+    import asyncio
+
+    old_llm = app.state.llm
+    await client.post("/api/v1/projects", json={"name": "P"})
+
+    class _Boom:
+        async def chat(self, *a, **k):
+            raise RuntimeError("模型欠费")
+
+    app.state.llm = _Boom()
+    data = _xmind_rich(tmp_path / "a.xmind", [_n("登录", ["正常登录"])])
+    token = (await client.post("/api/v1/projects/P/cases/import/preview", files={"files": ("a.xmind", data, "application/octet-stream")},
+                               data={"mode": "points"})).json()["token"]
+    for _ in range(200):
+        r = await client.get(f"/api/v1/cases/import/preview/{token}")
+        if r.status_code != 200 or not r.json().get("organizing"):
+            break
+        await asyncio.sleep(0.02)
+    assert r.status_code == 502 and "模型欠费" in r.json()["detail"]
+    app.state.llm = old_llm
+
+
+def test_XMind8旧格式也能读成节点树(tmp_path):
+    import zipfile
+
+    from app.knowledge.xmind_points import chunks_of, load_xmind_tree, outline_of
+
+    xml = ('<?xml version="1.0" encoding="UTF-8"?><xmap-content xmlns="urn:xmind:xmap:xmlns:content:2.0" version="2.0">'
+           '<sheet id="s"><topic id="r"><title>用例</title><children><topics type="attached">'
+           '<topic id="a"><title>登录</title><marker-refs><marker-ref marker-id="priority-1"/></marker-refs>'
+           '<notes><plain>先注册</plain></notes><children><topics type="attached"><topic id="b"><title>正常登录</title></topic></topics></children></topic>'
+           '</topics></children></topic></sheet></xmap-content>')
+    path = tmp_path / "old.xmind"
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("content.xml", xml)
+    [root] = load_xmind_tree(path)
+    login = root["children"][0]
+    assert login["title"] == "登录" and login["priority"] == "P0" and login["notes"] == "先注册" and login["children"][0]["title"] == "正常登录"
+    assert outline_of(login) == "[n2] 登录 〔优先级 P0〕 〔备注：先注册〕\n  [n3] 正常登录"
+    assert [[u["id"] for u in c] for c in chunks_of(root["children"])] == [["n2"]]

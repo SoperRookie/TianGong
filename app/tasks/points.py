@@ -154,7 +154,7 @@ def normalize_points(modules: list[dict]) -> list[dict]:
                     item["ref"] = ref
                 # 保留实体字段（已实体化的测试点二次归一化时不丢状态）
                 for key in ("tp_id", "status", "locked", "comment", "reject_count", "source", "warnings",
-                            "version", "basis", "combo_from", "ai_review", "terminal", "scenario", "merged_from", *REJECT_FIELDS):
+                            "version", "basis", "combo_from", "ai_review", "terminal", "scenario", "merged_from", "priority", *REJECT_FIELDS):
                     if key in p:
                         item[key] = p[key]
                 points.append(item)
@@ -440,6 +440,8 @@ def add_points(modules: list[dict], additions: list[dict], source: str, seq_floo
             **({"combo_from": list(item["combo_from"])} if isinstance(item.get("combo_from"), list) and item["combo_from"] else {}),
             **({"terminal": term} if (term := str(item.get("terminal") or "").strip()) else {}),
             **({"scenario": sc} if (sc := str(item.get("scenario") or "").strip()) else {}),
+            # 导入的测试点原文件里标了优先级：生成的用例沿用它，不由模型另定
+            **({"priority": pr} if (pr := str(item.get("priority") or "").strip().upper()) in ("P0", "P1", "P2", "P3") else {}),
             "status": "pending", "locked": False, "comment": "",
             "reject_count": 0, "source": source, "version": 1,
             "warnings": coarse_warnings(text),

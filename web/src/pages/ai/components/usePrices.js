@@ -38,7 +38,7 @@ export function usePrices() {
 export const PROMPT_NAMES = {
   analyst: '需求拆解', requirement_analysis: '需求分析', generator: '用例生成', reviewer: '用例评审', fix_instruction: '定点修正指令',
   gap_check: '覆盖查漏', dup_judge: '语义查重', point_fix: '测试点修改', case_fix: '用例修改', requirement_diff: '需求变更', learning: '修改习惯学习',
-  point_supplement: '测试点补充', point_compare: '人工与 AI 测试点对比', vision_image: '图片理解', e2e_scenarios: '端到端场景', terminal_classify: '章节归端',
+  point_supplement: '测试点补充', point_compare: '人工与 AI 测试点对比', vision_image: '图片理解', e2e_scenarios: '端到端场景', xmind_points: '脑图整理成测试点', terminal_classify: '章节归端',
   requirement_analysis_review: '需求分析复核', analysis_judge: '评测裁判', knowledge_cases_block: '注入·历史用例', knowledge_refs_block: '注入·需求规则',
   rules_block: '注入·规则', memory_block: '注入·记忆', point_extend: '经验延伸', point_combine: '组合延伸', requirement_outline: '长需求大纲',
   blind_spot_verify: '盲区复核', requirement_extract: '需求提取', requirement_extract_gap: '提取补漏', requirement_extract_crosscheck: '提取交叉核对',
