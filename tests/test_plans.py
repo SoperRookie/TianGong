@@ -277,6 +277,12 @@ async def test_plan_run_flow_and_attachments(client, tmp_path):
     resp = await client.post(f"/api/v1/plans/{pid}/runs/{rid}/results",
                              json={"items": [{"item_id": item_id, "status": "fail", "note": "BUG-1"}]})
     assert resp.status_code == 400 and "失败分类" in resp.json()["detail"]
+    # 一批里有一条不合格：整批不生效，前面合格的那条不留结果、也不算认领
+    resp = await client.post(f"/api/v1/plans/{pid}/runs/{rid}/results",
+                             json={"items": [{"item_id": item_id, "status": "pass"}, {"item_id": "nope", "status": "pass"}]})
+    assert resp.status_code == 400
+    after = (await client.get(f"/api/v1/plans/{pid}")).json()
+    assert item_id not in after["runs"][0]["results"] and after["items"][0] == detail["items"][0]
     resp = await client.post(
         f"/api/v1/plans/{pid}/runs/{rid}/results",
         json={"items": [{"item_id": item_id, "status": "fail", "note": "第 1 步按钮不存在",

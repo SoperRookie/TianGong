@@ -12,11 +12,13 @@ import { FAIL_REASONS, EXEC_STATUSES } from '@/utils/consts'
 import { TgBadge, TgPrio, TgSeg, TgEmpty, TgIcon, TgAttachPreview } from '@/components/ui'
 import CaseSteps from './components/CaseSteps.vue'
 import TriageBox from './components/TriageBox.vue'
+import { usePlanItems } from './components/planItems'
 
 const route = useRoute(), router = useRouter(), auth = useAuthStore(), ui = useUiStore()
 const id = computed(() => String(route.params.id || '')), rid = computed(() => String(route.params.rid || ''))
 const base = computed(() => `/api/v1/plans/${id.value}/runs/${rid.value}`)
-const { data: plan, loading, error, reload } = useLoad(() => api.get(`/api/v1/plans/${id.value}`), { deps: [id] })
+const { data: plan, loading, error, reload } = useLoad(() => api.get(`/api/v1/plans/${id.value}`, { slim: 1 }), { deps: [id] })
+const { fullOf } = usePlanItems(() => id.value)
 const run = computed(() => (plan.value?.runs || []).find(r => r.run_id === rid.value) || null)
 const results = ref({}), summary = ref(null), attachments = ref([])
 watch(run, r => { if (r) { results.value = { ...(r.results || {}) }; summary.value = r.summary; attachments.value = [...(r.attachments || [])] } })
@@ -62,6 +64,8 @@ watch([filter, mine], ([f, m]) => router.replace({ query: { ...route.query, f: f
 /* 选中项（进 query sel） */
 const selId = ref(String(route.query.sel || ''))
 const sel = computed(() => items.value.find(i => i.item_id === selId.value) || null)
+// 选中这条的完整内容（步骤、前置）：计划是精简取的，选中时再取这一条
+const selFull = computed(() => fullOf(sel.value))
 const selResult = computed(() => sel.value ? results.value[sel.value.item_id] || null : null)
 watch(list, l => { if (!l.length) return; if (!selId.value || !l.some(i => i.item_id === selId.value)) selId.value = (l.find(i => !results.value[i.item_id]) || l[0]).item_id }, { immediate: true })
 watch(selId, v => { if (v !== String(route.query.sel || '')) router.replace({ query: { ...route.query, sel: v || undefined } }); failOpen.value = false; blockOpen.value = false; triageOpen.value = !!(results.value[v]?.triage); nextTick(() => document.querySelector(`[data-item="${v}"]`)?.scrollIntoView({ block: 'nearest' })) })
@@ -209,7 +213,7 @@ const rCls = s => ({ pass: 'pass', fail: 'fail', blocked: 'block', skipped: 'ski
           <div class="detail-title">{{ sel.title }}</div>
           <div v-if="sel.drift" class="information" style="margin-bottom:10px"><span>{{ sel.drift.reason }}，这里显示的还是加入计划时的内容（快照 v{{ sel.version_no }}）。<a v-if="sel.drift.state === 'newer' && canManage" class="link" @click="syncItem(sel)">更新到最新内容</a><template v-else-if="sel.drift.state === 'newer'">需要计划负责人更新。</template></span></div>
           <div v-if="selResult?.stale" class="attention" style="margin-bottom:10px"><TgIcon name="alert" :size="14" /> 本轮结果是按更新前的用例内容记录的，建议按最新内容复测。</div>
-          <CaseSteps :snapshot="sel.snapshot" :result="selResult" :failed-step="selResult?.triage?.failed_step || 0" />
+          <CaseSteps :snapshot="selFull?.snapshot || sel.snapshot" :result="selResult" :failed-step="selResult?.triage?.failed_step || 0" />
           <div v-if="selResult && (selResult.status === 'fail' || selResult.status === 'blocked')" class="attention" style="margin-top:10px">
             <TgIcon name="alert" :size="14" /><div style="flex:1"><b>{{ selResult.status === 'fail' ? '失败' : '阻塞' }}：</b><span v-if="selResult.reason" class="tag">{{ selResult.reason }}</span> {{ selResult.note || '（没填）' }}<template v-if="selResult.triage"> · AI 归因：<b>{{ selResult.triage.category }}</b>（置信度 {{ selResult.triage.confidence }}）<span v-if="selResult.triage.adopted" class="tag">已采纳</span></template></div>
             <button v-if="selResult.status === 'fail'" type="button" class="btn small" @click="triageOpen = !triageOpen">{{ triageOpen ? '收起归因' : (selResult.triage ? '查看归因' : 'AI 归因') }}</button>
@@ -226,7 +230,7 @@ const rCls = s => ({ pass: 'pass', fail: 'fail', blocked: 'block', skipped: 'ski
           </div>
           <div v-if="failOpen" class="fail-form">
             <div><div class="tiny" style="font-weight:700;margin-bottom:5px">失败分类（必填）</div><select v-model="fail.reason" class="select" style="width:100%"><option v-for="r in FAIL_REASONS" :key="r">{{ r }}</option></select></div>
-            <div><div class="tiny" style="font-weight:700;margin-bottom:5px">失败步骤</div><select v-model="fail.step" class="select" style="width:100%"><option :value="0">未指定</option><option v-for="(s, i) in (sel.snapshot?.steps || [])" :key="i" :value="i + 1">第 {{ i + 1 }} 步</option></select></div>
+            <div><div class="tiny" style="font-weight:700;margin-bottom:5px">失败步骤</div><select v-model="fail.step" class="select" style="width:100%"><option :value="0">未指定</option><option v-for="(s, i) in (selFull?.snapshot?.steps || [])" :key="i" :value="i + 1">第 {{ i + 1 }} 步</option></select></div>
             <div class="full"><textarea id="fail-note" v-model="fail.note" class="field" rows="3" placeholder="原因 / 缺陷号（必填）：实际结果是什么" /></div>
             <div class="full drop" @dragover.prevent @drop.prevent="fail.files = [...fail.files, ...$event.dataTransfer.files]">
               <label style="cursor:pointer"><TgIcon name="upload" :size="14" /> 拖放或选择截图 · 记录失败后自动上传并关联本条 · AI 归因会读取截图 <input type="file" multiple hidden accept="image/*,.log,.txt,.mp4,.zip" @change="fail.files = [...fail.files, ...$event.target.files]" /></label>
@@ -238,7 +242,7 @@ const rCls = s => ({ pass: 'pass', fail: 'fail', blocked: 'block', skipped: 'ski
             <div class="full"><div class="tiny" style="font-weight:700;margin-bottom:5px">阻塞原因（必填）</div><textarea id="block-note" v-model="block.note" class="field" rows="2" placeholder="环境 / 依赖 / 数据等阻塞原因，或缺陷号" /></div>
             <div class="full row" style="justify-content:flex-end"><button type="button" class="btn small" @click="blockOpen = false">取消 <kbd>Esc</kbd></button><button type="button" class="btn small primary" :disabled="submitting" @click="confirmBlock">记录阻塞并跳下一条 <kbd>{{ $mod }}⏎</kbd></button></div>
           </div>
-          <TriageBox v-if="triageOpen && selResult?.status === 'fail'" :plan-id="id" :run-id="rid" :item="sel" :result="selResult" :active="active" :can-run="canRun" @updated="onTriaged" @close="triageOpen = false" />
+          <TriageBox v-if="triageOpen && selResult?.status === 'fail'" :plan-id="id" :run-id="rid" :item="selFull || sel" :result="selResult" :active="active" :can-run="canRun" @updated="onTriaged" @close="triageOpen = false" />
           <div v-if="selAtts.length" class="mt"><div class="tiny" style="font-weight:700;margin-bottom:4px">本条附件</div><div class="row"><span v-for="a in selAtts" :key="a.att_id" class="tag link" title="点击预览" @click="preview = a">{{ a.filename }} · {{ fmtSize(a.size) }}</span></div></div>
           <TgAttachPreview v-model="preview" :list="selAtts" :url="a => `/api/v1/plans/${id}/attachments/${a.att_id}`" />
           <div v-if="selResult?.history?.length" class="mt"><div class="tiny" style="font-weight:700;margin-bottom:4px">复测历史</div><div class="list"><div v-for="(h, i) in selResult.history" :key="i"><TgBadge :status="h.status" /> {{ h.by }} · {{ fmtTime(h.at) }}<span v-if="h.reason" class="tag" style="margin-left:4px">{{ h.reason }}</span><span v-if="h.note" class="muted"> · {{ h.note }}</span></div></div></div>

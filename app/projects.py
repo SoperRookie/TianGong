@@ -524,6 +524,11 @@ class ModuleStore:
         self._doc = DocStore("modules")
         self._items: dict[str, dict] = self._doc.load_all()
 
+    @property
+    def rev(self) -> int:
+        """模块树的版本号（每次写入加一），做缓存的地方用。"""
+        return self._doc.rev
+
     # ---- 查询 ----
 
     def get(self, module_id: str) -> dict | None:

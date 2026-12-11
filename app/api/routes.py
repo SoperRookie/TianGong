@@ -2780,6 +2780,11 @@ async def review_task(request: Request, task_id: str, body: ReviewBody) -> dict:
     response = _finalize_task(store, task_id, task_dir, record.sources, result,
                               request.app.state.templates.get((record.context or {}).get("template_id")))
     response["review"] = {**counts, "log_entries": len(record.review_log), "hints": hints}
+    if not counts["modify"] and not counts["delete"]:
+        # 只改了审核状态（通过 / 驳回 / 解锁 / 提交）：把变化的部分带回去，页面就地更新，不必每点一下都重拉整份任务详情
+        new_log = record.review_log[len(snapshot[2]):]
+        response["patch"] = {"case_reviews": {e["uid"]: record.case_reviews.get(e["uid"]) or {} for e in new_log},
+                             "review_log": new_log}
     if any(counts[k] for k in ("approve", "modify", "delete", "unlock")):
         # 知识沉淀：评审通过 / 人工定稿的用例进测试用例库（整任务按来源替换）
         # 同任务只保留一个在跑的作业、连续评审合并成一次（延迟 knowledge_ingest_delay_seconds），只给变化的用例算向量
@@ -5221,13 +5226,21 @@ def _plan_item_drift(app, item: dict, cache: dict) -> dict | None:
             "reason": "源用例已更新" if ok else "源用例已修改，还没重新通过审核"}
 
 
-def _plan_view(plan: dict, request: Request | None = None) -> dict:
+_SLIM_SNAPSHOT_KEYS = ("keywords", "hours")   # 列表里要用到的：搜索关键词、工时合计
+
+
+def _plan_view(plan: dict, request: Request | None = None, slim: bool = False) -> dict:
+    """slim=True：每条用例的快照只留列表用得到的字段（步骤、前置等大头不带），并标 snapshot_slim；
+    完整的一条用 GET /plans/{id}/items/{item_id} 取。上千条用例的计划，完整详情有几 MB。"""
     from app.plans import PLAN_STATUSES, people_summary, plan_summary, run_summary
 
     items = plan["items"]
     if request is not None:
         cache: dict = {}
         items = [({**i, "drift": d} if (d := _plan_item_drift(request.app, i, cache)) else i) for i in items]
+    if slim:
+        items = [{**i, "snapshot": {k: v for k in _SLIM_SNAPSHOT_KEYS if (v := (i.get("snapshot") or {}).get(k))},
+                  "snapshot_slim": True} for i in items]
     return {
         **plan,
         "items": items,
@@ -5266,7 +5279,7 @@ async def my_plan_items(request: Request, include_done: bool = False) -> dict:
                 "run_name": run["name"] if run else None, "run_active": active,
                 "item_id": it["item_id"], "case_id": it["case_id"], "title": it["title"],
                 "module": it.get("module", ""), "priority": it.get("priority", ""),
-                "version_no": it.get("version_no"), "snapshot": it.get("snapshot"),
+                "version_no": it.get("version_no"),   # 快照不带：这一页只列条目，步骤在执行面板里看
                 "result": res,
             })
     out.sort(key=lambda x: (not x["run_active"], x["plan_name"], x["module"], x["case_id"]))
@@ -5387,8 +5400,19 @@ async def create_plan(request: Request, body: PlanBody) -> dict:
 
 
 @router.get("/api/v1/plans/{plan_id}")
-async def get_plan(request: Request, plan_id: str) -> dict:
-    return _plan_view(_plan(request, plan_id, "plan.view"), request)
+async def get_plan(request: Request, plan_id: str, slim: bool = False) -> dict:
+    return _plan_view(_plan(request, plan_id, "plan.view"), request, slim=slim)
+
+
+@router.get("/api/v1/plans/{plan_id}/items/{item_id}")
+async def get_plan_item(request: Request, plan_id: str, item_id: str) -> dict:
+    """计划里的一条用例（含完整快照）：计划详情用 slim=true 取时，点开某条再取它。"""
+    plan = _plan(request, plan_id, "plan.view")
+    item = next((i for i in plan["items"] if i["item_id"] == item_id), None)
+    if item is None:
+        raise HTTPException(status_code=404, detail=f"计划里没有这条用例: {item_id}")
+    drift = _plan_item_drift(request.app, item, {})
+    return {**item, "drift": drift} if drift else item
 
 
 class PlanUpdateBody(BaseModel):
@@ -5850,7 +5874,10 @@ async def record_plan_results(
     can_proxy = _can(request, plan.get("project"), "plan.assign")
     proxied: dict[str, str] = {}
     import copy
-    rollback = copy.deepcopy((plan["items"], run["results"]))
+    # 回滚用的备份只留这次要动的条目（原来每打一条结果都把整个计划的全部用例快照深拷贝一遍）
+    touched = {e.item_id for e in body.items}
+    rollback = copy.deepcopy(({k: by_id[k] for k in touched if k in by_id},
+                              {k: run["results"][k] for k in touched if k in run["results"]}))
     try:
       for entry in body.items:
           item = by_id.get(entry.item_id)
@@ -5897,8 +5924,14 @@ async def record_plan_results(
               ]) if prev else [],
           }
     except HTTPException:
-        plan["items"][:], run["results"] = rollback[0], rollback[1]
-        by_id_new = {i["item_id"]: i for i in plan["items"]}
+        for k, snap in rollback[0].items():
+            by_id[k].clear()
+            by_id[k].update(snap)
+        for k in touched:
+            if k in rollback[1]:
+                run["results"][k] = rollback[1][k]
+            else:
+                run["results"].pop(k, None)
         raise
     request.app.state.plans.save(plan)
     summary = run_summary(plan, run)
@@ -9182,12 +9215,72 @@ async def backfill_all_knowledge(request: Request) -> dict:
 CASE_SOURCE_KINDS = {"ai": "ai", "ai_fix": "ai", "manual": "manual", "copy": "manual", "final": "manual", "import": "import"}
 
 
+_LIBRARY_CACHE: dict[tuple, dict] = {}
+_LIBRARY_CACHE_MAX = 4
+
+
+def _library_rows(request: Request, project: str | None, business_line: str) -> dict:
+    """用例库的底表：范围内全部正式用例，带归属的项目模块、来源大类与端，以及筛选前的各项计数。
+
+    原来每翻一页、每改一个筛选条件都把范围内所有任务的所有用例重新聚合一遍（几万条用例时单进程要占住零点几秒到一秒）。
+    现在按「任务 / 测试计划 / 模块树的版本号」缓存：三者都没变就直接用上一次的结果，翻页与筛选只在这份底表上过滤。
+    返回的行是缓存里共用的，调用方只读、不得改。"""
+    from app.module_links import link_terminals
+    from app.reports import project_cases
+    from app.terminals import case_terminals
+
+    st = request.app.state
+    visible = None if project else _visible_projects(request)
+    line_projects = _line_projects(request, business_line)
+    key = (project or "", None if visible is None else tuple(sorted(visible)),
+           None if line_projects is None else tuple(sorted(line_projects)), st.tasks.rev, st.plans.rev, st.modules.rev)
+    hit = _LIBRARY_CACHE.get(key)
+    if hit is not None:
+        return hit
+    records = (st.tasks.list(limit=100000, project=project) if project
+               else st.tasks.list(limit=100000, projects=visible))
+    if line_projects is not None:
+        records = [r for r in records if (r.context or {}).get("project") in line_projects]
+    rows = [r for r in project_cases(records, project or None, plans=st.plans.list()) if r["review"] == "approved"]
+    by_task = {r.task_id: r for r in records}
+    trees: dict = {}
+    links_of: dict[str, dict] = {}
+    terms_of: dict[str, dict] = {}
+    module_counts: dict[str, int] = {}
+    module_id_counts: dict[str, int] = {}
+    source_counts: dict[str, int] = {}
+    terminal_counts: dict[str, int] = {}
+    for r in rows:
+        tid = r["task_id"]
+        if r["module"]:
+            module_counts[r["module"]] = module_counts.get(r["module"], 0) + 1
+        if tid not in links_of:
+            links_of[tid] = _task_module_links(request, by_task[tid], trees)
+            tree = trees[(by_task[tid].context or {}).get("project") or ""]
+            terms_of[tid] = case_terminals(by_task[tid], link_terminals(links_of[tid], tree))
+        link = links_of[tid].get(str(r["module"] or "").strip()) or {}
+        r["module_id"], r["module_path"], r["module_match"] = link.get("module_id", ""), link.get("path", ""), link.get("match", "none")
+        module_id_counts[r["module_id"]] = module_id_counts.get(r["module_id"], 0) + 1
+        r["source_kind"] = CASE_SOURCE_KINDS.get(r.get("source") or "ai", "manual")
+        source_counts[r["source_kind"]] = source_counts.get(r["source_kind"], 0) + 1
+        r["terminal"] = terms_of[tid].get(r["uid"]) or "other"
+        terminal_counts[r["terminal"]] = terminal_counts.get(r["terminal"], 0) + 1
+    out = {"rows": rows, "module_counts": module_counts, "module_id_counts": module_id_counts,
+           "modules": sorted(module_counts), "creators": sorted({r["created_by"] for r in rows if r.get("created_by")}),
+           "source_counts": source_counts, "terminal_counts": terminal_counts}
+    while len(_LIBRARY_CACHE) >= _LIBRARY_CACHE_MAX:
+        _LIBRARY_CACHE.pop(next(iter(_LIBRARY_CACHE)))
+    _LIBRARY_CACHE[key] = out
+    return out
+
+
 @router.get("/api/v1/cases")
 async def list_all_cases(
     request: Request, project: str | None = None, module: str = "", priority: str = "",
     review: str = "", keyword: str = "", page: int = 1, page_size: int = 20, business_line: str = "",
     exec_status: str = "", created_by: str = "", module_id: str = "",
     case_id: str = "", title: str = "", keywords: str = "", steps: str = "", source: str = "",
+    terminal: str = "",
 ) -> dict:
     """全库用例列表（测试用例页）：只收录审核通过的正式用例——待审核 / 已驳回 / 草稿用例留在各自任务的用例审核页，
     不进入用例中心；跨项目/任务聚合，支持筛选与分页（20/50/100/200，默认 20）。
@@ -9197,6 +9290,7 @@ async def list_all_cases(
     分项查询（都是包含匹配、不分大小写，与上面的筛选一起按「且」组合）：case_id 编号 / title 标题 / keywords 用例关键词 /
     steps 前置条件、步骤与预期；每一项里用空格、逗号、顿号隔开的几个词要同时命中。
     source 来源：ai（AI 编写：生成与 AI 修改）/ manual（人工编写：人工新增、复制、终稿）/ import（导入）。
+    terminal 端：每条带 terminal（见 app/terminals.py，跟随模块归属），按它筛选；返回 terminal_counts（筛选前各端的条数）。
     每条带归属的项目模块 module_id / module_path / module_match（见 app/module_links.py）；module_id 按项目模块筛选
     （含其下级模块，none = 未归属）。
     返回 module_counts（当前项目范围各模块正式用例数）、module_id_counts（按归属的项目模块计数，空串键 = 未归属）
@@ -9211,32 +9305,16 @@ async def list_all_cases(
         )
     if project:
         _require_project(request, project, "case.view")
-    records = (request.app.state.tasks.list(limit=100000, project=project) if project
-               else request.app.state.tasks.list(limit=100000, projects=_visible_projects(request)))
-    line_projects = _line_projects(request, business_line)
-    if line_projects is not None:
-        records = [r for r in records if (r.context or {}).get("project") in line_projects]
-    rows = [r for r in project_cases(records, project or None, plans=request.app.state.plans.list())
-            if r["review"] == "approved"]
-    by_task = {r.task_id: r for r in records}
-    trees: dict = {}
-    links_of: dict[str, dict] = {}
-    module_counts: dict[str, int] = {}
-    module_id_counts: dict[str, int] = {}
-    for r in rows:
-        if r["module"]:
-            module_counts[r["module"]] = module_counts.get(r["module"], 0) + 1
-        if r["task_id"] not in links_of:
-            links_of[r["task_id"]] = _task_module_links(request, by_task[r["task_id"]], trees)
-        link = links_of[r["task_id"]].get(str(r["module"] or "").strip()) or {}
-        r["module_id"], r["module_path"], r["module_match"] = link.get("module_id", ""), link.get("path", ""), link.get("match", "none")
-        module_id_counts[r["module_id"]] = module_id_counts.get(r["module_id"], 0) + 1
-    modules = sorted(module_counts)
-    creators = sorted({r["created_by"] for r in rows if r.get("created_by")})
-    source_counts: dict[str, int] = {}
-    for r in rows:
-        r["source_kind"] = CASE_SOURCE_KINDS.get(r.get("source") or "ai", "manual")
-        source_counts[r["source_kind"]] = source_counts.get(r["source_kind"], 0) + 1
+    base = _library_rows(request, project, business_line)
+    rows = base["rows"]
+    module_counts, module_id_counts = base["module_counts"], base["module_id_counts"]
+    modules, creators, source_counts = base["modules"], base["creators"], base["source_counts"]
+    terminal = terminal.strip()
+    if terminal:   # 端：筛完再算各模块的数量，左侧选了端时模块树上的数字才对得上
+        rows = [r for r in rows if r["terminal"] == terminal]
+        module_id_counts = {}
+        for r in rows:
+            module_id_counts[r["module_id"]] = module_id_counts.get(r["module_id"], 0) + 1
     if source:
         if source not in ("ai", "manual", "import"):
             raise HTTPException(status_code=400, detail="source 仅支持 ai / manual / import")
@@ -9296,7 +9374,7 @@ async def list_all_cases(
         "cases": rows[start:start + page_size],
         "total": total, "page": page, "page_size": page_size, "pages": pages,
         "modules": modules, "module_counts": module_counts, "module_id_counts": module_id_counts, "creators": creators,
-        "source_counts": source_counts,
+        "source_counts": source_counts, "terminal_counts": base["terminal_counts"],
     }
 
 
@@ -9833,6 +9911,8 @@ async def list_tasks(
                                      if isinstance(p, dict) and p.get("status", "pending") == "pending"),
                 "case_pending": sum(1 for c in (r.result or {}).get("cases", [])
                                     if (r.case_reviews.get(str(c.get("uid") or "")) or {}).get("status", "pending") == "pending"),
+                # 已通过 / 已驳回数：设计任务页每行的「正式 / 待审 / 驳回」用（原来为这几个数字拉项目的全部用例，一次几十 MB）
+                **_case_review_counts(r),
                 "revision_count": len(r.revisions),
                 "error": r.error,
                 **({"deleted_at": r.deleted_at, "deleted_by": r.deleted_by} if r.deleted_at else {}),
@@ -10421,19 +10501,46 @@ async def get_task(request: Request, task_id: str) -> dict:
             "module_links": _task_module_links(request, record)}
 
 
+def _case_review_counts(record: TaskRecord) -> dict:
+    approved = rejected = 0
+    reviews = record.case_reviews
+    for c in (record.result or {}).get("cases", []):
+        st = (reviews.get(str(c.get("uid") or "")) or {}).get("status")
+        if st == "approved":
+            approved += 1
+        elif st == "rejected":
+            rejected += 1
+    return {"case_approved": approved, "case_rejected": rejected}
+
+
+_TASK_SCOPE_CACHE: dict[str, tuple] = {}
+
+
 def _task_scope(request: Request, record: TaskRecord, trees: dict) -> dict:
     """任务落在项目模块树的哪些模块、哪些端上（任务列表按左侧模块树筛选与计数用）：
     module_ids 测试点 / 用例归属的项目模块，unlinked 是否有没归属的，terminals 测试点与用例的端。trees 为按项目缓存的模块清单。"""
     from app.module_links import link_terminals
     from app.terminals import case_terminals, point_terminal
 
+    project = (record.context or {}).get("project") or ""
+    if project not in trees:
+        from app.module_links import project_nodes
+
+        trees[project] = project_nodes(request.app.state.modules, project)
+    tree = trees[project]
+    # 按「任务版本号 + 模块树」缓存：任务列表每次打开 / 自动刷新都要给所有任务算一遍，用例多了单进程要占住近一秒
+    key = (request.app.state.tasks.rev_of(record.task_id), project, tree["sig"])
+    hit = _TASK_SCOPE_CACHE.get(record.task_id)
+    if hit is not None and hit[0] == key:
+        return hit[1]
     links = _task_module_links(request, record, trees)
-    tree = trees[(record.context or {}).get("project") or ""]
     terms = set(case_terminals(record, link_terminals(links, tree)).values())
     for entry in (record.analysis or {}).get("test_points") or []:
         terms.update(point_terminal(p) for p in entry.get("points") or [] if isinstance(p, dict))
-    return {"module_ids": sorted({v["module_id"] for v in links.values() if v["module_id"]}),
-            "unlinked": any(not v["module_id"] for v in links.values()), "terminals": sorted(terms)}
+    out = {"module_ids": sorted({v["module_id"] for v in links.values() if v["module_id"]}),
+           "unlinked": any(not v["module_id"] for v in links.values()), "terminals": sorted(terms)}
+    _TASK_SCOPE_CACHE[record.task_id] = (key, out)
+    return out
 
 
 def _link_terminals(request: Request, record: TaskRecord) -> dict[str, str]:
@@ -10451,6 +10558,16 @@ def _fill_terminals(request: Request, record: TaskRecord) -> bool:
     n = fill_point_terminals(record.analysis)
     n += fill_link_terminals(record.analysis, _link_terminals(request, record))
     return bool(n)
+
+
+@router.get("/api/v1/tasks/{task_id}/cases/{uid}")
+async def get_task_case(request: Request, task_id: str, uid: str) -> dict:
+    """任务里的一条用例（完整内容 + 审核状态）。用例库抽屉修改用例时取它，不必为一条用例拉整份任务详情。"""
+    record = _task(request, task_id, "case.view")
+    case = next((c for c in (record.result or {}).get("cases") or [] if str(c.get("uid") or "") == uid), None)
+    if case is None:
+        raise HTTPException(status_code=404, detail=f"用例不存在: {uid}")
+    return {"case": case, "review": record.case_reviews.get(uid) or {}}
 
 
 def _task_module_links(request: Request, record: TaskRecord, trees: dict | None = None) -> dict[str, dict]:

@@ -220,6 +220,33 @@ async def test_用例中心筛选_执行状态_创建人_关键词覆盖步骤(c
     # 创建人
     assert (await client.get("/api/v1/cases", params={"project": "P", "created_by": "anonymous"})).json()["total"] == 3
     assert (await client.get("/api/v1/cases", params={"project": "P", "created_by": "nobody"})).json()["total"] == 0
+    # 端：每条带 terminal，可按它筛选，terminal_counts 是筛选前的分布
+    lib = (await q()).json()
+    assert all(c["terminal"] for c in lib["cases"]) and sum(lib["terminal_counts"].values()) == 3
+    t0 = lib["cases"][0]["terminal"]
+    assert (await q(terminal=t0)).json()["total"] == lib["terminal_counts"][t0] and (await q(terminal="没有这个端")).json()["total"] == 0
+    # 任务列表每行带已通过 / 已驳回数（设计任务页不再为它拉全部用例）
+    row = next(t for t in (await client.get("/api/v1/tasks", params={"project": "P"})).json()["tasks"] if t["task_id"] == tid)
+    assert row["case_count"] == 3 and row["case_approved"] == 3 and row["case_rejected"] == 0
+    # 单条用例
+    one = (await client.get(f"/api/v1/tasks/{tid}/cases/{cases[0]['uid']}")).json()
+    assert one["case"]["title"] == "正常登录" and one["case"]["steps"] and one["review"]["status"] == "approved"
+    assert (await client.get(f"/api/v1/tasks/{tid}/cases/nope")).status_code == 404
+    # 只改审核状态的评审带回增量；用例库的缓存跟着任务变（解锁后不再是正式用例）
+    r = (await client.post(f"/api/v1/tasks/{tid}/review", json={"items": [{"case_id": cases[2]["case_id"], "action": "unlock", "comment": "要改"}]})).json()
+    assert set(r["patch"]["case_reviews"]) == {cases[2]["uid"]} and len(r["patch"]["review_log"]) == 1
+    assert r["patch"]["case_reviews"][cases[2]["uid"]]["status"] != "approved"
+    assert (await q()).json()["total"] == 2
+    # 计划详情 slim：快照不带步骤，单条接口取完整的；「分配给我」不带快照
+    slim = (await client.get(f"/api/v1/plans/{pid}", params={"slim": "true"})).json()
+    assert len(slim["items"]) == 3 and all(i["snapshot_slim"] and "steps" not in i["snapshot"] for i in slim["items"])
+    assert slim["summary"] == (await client.get(f"/api/v1/plans/{pid}")).json()["summary"]
+    full = (await client.get(f"/api/v1/plans/{pid}/items/{item_id}")).json()
+    assert full["snapshot"]["steps"] and full["item_id"] == item_id
+    assert (await client.get(f"/api/v1/plans/{pid}/items/nope")).status_code == 404
+    # 响应压缩：大于 1KB 的响应在浏览器声明支持时压缩
+    resp = await client.get(f"/api/v1/plans/{pid}", headers={"Accept-Encoding": "gzip"})
+    assert resp.headers.get("content-encoding") == "gzip" and resp.json()["plan_id"] == pid
 
 
 async def test_直接导入到项目_不用先建任务(client):

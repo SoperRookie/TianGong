@@ -232,6 +232,11 @@ app = FastAPI(
 app.include_router(router)
 # 项目名可含「/」：%2F 过路由时不解码（app/api/path_params.py），须在最外层，先于鉴权中间件看到路径
 app.add_middleware(KeepEncodedSlashMiddleware)
+# 响应压缩：接口返回的 JSON 动辄几百 KB 到几 MB（任务详情、计划详情），前面的 nginx 也没开 gzip，原来全部原样传输。
+# 压缩级别取 4：JSON 已能压到十分之一左右，再高只是多耗 CPU（默认 9 级压几 MB 的响应会明显占住单进程）
+from starlette.middleware.gzip import GZipMiddleware  # noqa: E402
+
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=4)
 
 # 前端第三方库本地托管（kity / kityminder-core，MeterSphere 同款脑图内核）：内网部署无外部依赖
 from fastapi.staticfiles import StaticFiles  # noqa: E402
@@ -314,6 +319,9 @@ async def auth_middleware(request: Request, call_next):
     # 长期缓存旧版脚本（脑图内核修复后页面仍加载旧 kity 的根因）
     if path == "/" or path.startswith(("/vendor/", "/brand/")) or path.endswith(".html"):
         response.headers["Cache-Control"] = "no-cache"
+    elif path.startswith("/assets/") and response.status_code == 200:
+        # 构建产物文件名带内容哈希，内容变了名字就变：让浏览器长期缓存，不必每次打开页面都回源校验
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
     if described is not None:
         kind, action, target = described
         user = getattr(request.state, "user", None)

@@ -120,9 +120,15 @@ const scrollTo = id => setTimeout(() => document.querySelector(`[data-uid="${id}
 function select(id) { const p = pageOf(x => x.uid === id); setQ({ sel: id, page: p > 1 ? String(p) : '' }); mode.value = ''; scrollTo(id) }
 function move(d) { const list = shown.value; if (!list.length) return; const i = list.findIndex(c => c.uid === sel.value); select(list[(i + d + list.length) % list.length].uid) }
 function fail(e, prefix = '') { if (e.status === 409) { conflict.value = e.message; session.note(`${prefix}冲突：${e.message}`, 'err') } else session.note(`${prefix}失败：${e.message}`, 'err') }
+/* 只改了审核状态的评审（通过 / 驳回 / 解锁 / 提交）：接口带回变化的部分，就地更新；改了内容或删了用例的仍整份重拉 */
+function applyPatch(patch) {
+  if (!patch || !task.value) return false
+  task.value = { ...task.value, case_reviews: { ...(task.value.case_reviews || {}), ...(patch.case_reviews || {}) }, review_log: [...(task.value.review_log || []), ...(patch.review_log || [])] }
+  return true
+}
 async function review(items) {
   busy.value = true
-  try { const r = await api.post(`/api/v1/tasks/${tid.value}/review`, { items }); hints.value = r.review?.hints || []; conflict.value = ''; await reload(true); badge.refresh?.(true); return r } finally { busy.value = false }
+  try { const r = await api.post(`/api/v1/tasks/${tid.value}/review`, { items }); hints.value = r.review?.hints || []; conflict.value = ''; if (!applyPatch(r.patch)) await reload(true); badge.refresh?.(true); return r } finally { busy.value = false }
 }
 const nextOf = c => nextPendingId(shown.value, c.uid, 'uid', x => x.st === 'pending' && x.uid !== c.uid)
 const byId = id => cases.value.find(c => c.case_id === id)

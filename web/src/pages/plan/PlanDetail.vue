@@ -20,7 +20,7 @@ import AttachmentsPane from './components/AttachmentsPane.vue'
 const route = useRoute(), router = useRouter(), auth = useAuthStore(), ui = useUiStore()
 const id = computed(() => String(route.params.id || ''))
 const sub = computed(() => String(route.params.sub || 'items'))
-const { data: plan, loading, error, reload } = useLoad(() => api.get(`/api/v1/plans/${id.value}`), { deps: [id] })
+const { data: plan, loading, error, reload } = useLoad(() => api.get(`/api/v1/plans/${id.value}`, { slim: 1 }), { deps: [id] })
 watch(plan, p => { if (p) ui.setCrumb(p.name) })
 watch(() => route.fullPath, () => nextTick(() => { if (plan.value && route.name === 'plan-detail') ui.setCrumb(plan.value.name) }))
 onBeforeUnmount(() => ui.setCrumb(''))

@@ -97,6 +97,9 @@ async def test_服务重启_进行中的分析标记被清掉(client):
 
     rid = (await _new_req(client))["req_id"]
     app.state.requirements.set_analyzing(rid, True, by="u")
+    from app.db import wait_persist
+
+    wait_persist()   # 需求的写库走后台线程：模拟重启前先等它落库
     again = RequirementStore().get(rid)
     assert not again.get("analyzing") and "重启" in again["analysis_error"]
 
