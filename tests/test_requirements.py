@@ -752,3 +752,37 @@ async def test_AI分析完成后自动推荐答案_开关打开时跑_故障只�
     app.state.llm = StubLLM([ANALYSIS_REPLY, "不是 JSON", "还不是 JSON"])
     a = (await client.post(f"/api/v1/requirements/{rid}/analyze", json={})).json()
     assert a["open_questions"] == 2 and all(q["suggested_answer"] for q in a["questions"])   # 上一次的推荐还在（没被清掉）
+
+
+async def test_需求列表按模块含下级与端筛选_返回模块计数(client):
+    """左侧模块树：选上级模块连下级一起算，选端按需求挂的模块所在的端算，筛选在后端做（分页与总数对得上），并返回各模块的需求数。"""
+    project = "需求树项目"
+    await client.post("/api/v1/projects", json={"name": project})
+
+    async def mod(name, parent=None, kind=None):
+        r = await client.post(f"/api/v1/projects/{project}/modules", json={"name": name, "parent_id": parent, "kind": kind})
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    game, admin = await mod("游戏", kind="terminal"), await mod("代理端", kind="terminal")
+    series = await mod("女团色碟", game["module_id"])
+    pc = await mod("pc", series["module_id"])
+    report = await mod("报表", admin["module_id"])
+
+    async def req(title, module_id=""):
+        r = await client.post("/api/v1/requirements", data={"project": project, "title": title, "text": "内容", "module_id": module_id})
+        assert r.status_code == 200, r.text
+        return r.json()["req_id"]
+
+    a, b, c, d = await req("挂在下级", pc["module_id"]), await req("挂在上级", series["module_id"]), await req("另一个端", report["module_id"]), await req("没挂模块")
+    lst = lambda **p: client.get("/api/v1/requirements", params={"project": project, **p})
+    ids = lambda r: {x["req_id"] for x in r.json()["requirements"]}
+    full = await lst()
+    assert full.json()["module_id_counts"] == {pc["module_id"]: 1, series["module_id"]: 1, report["module_id"]: 1, "": 1}
+    assert ids(await lst(module_id=series["module_id"])) == {a, b}          # 含下级
+    assert ids(await lst(module_id=pc["module_id"])) == {a}
+    assert ids(await lst(module_id="none")) == {d}
+    by_end = await lst(terminal=game["terminal_key"], page_size=20)
+    assert ids(by_end) == {a, b} and by_end.json()["total"] == 2            # 端在后端筛，总数对得上
+    assert by_end.json()["module_id_counts"] == {pc["module_id"]: 1, series["module_id"]: 1}
+    assert ids(await lst(terminal=admin["terminal_key"])) == {c}

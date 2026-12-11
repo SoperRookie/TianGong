@@ -1,4 +1,5 @@
 <script setup>
+import { wantedIds, idMatch, terminalOfModule } from '@/pages/design/components/moduleLinks'
 /*
  待确认事项汇总：当前工作范围内所有需求（遍历需求列表 → 读每条有事项的需求详情），按需求分组；必须 / 建议 / 已确认筛选；
  就地回答 / 采纳 / 调级 / 重新打开；可跳到需求详情第 ④ 步。
@@ -39,7 +40,14 @@ async function refreshOne(reqId) {
   badge.refresh(true)
 }
 const all = computed(() => reqs.value.flatMap(r => (r.questions || []).map(q => ({ q, r }))))
-const inScope = computed(() => all.value.filter(({ q, r }) => (!scope.module || r.module_path === scope.module || (r.module_path || '').split('/').pop() === scope.module || q.module === scope.module) && (!kw.value.trim() || `${q.question} ${q.reason || ''} ${q.answer || ''} ${r.title}`.toLowerCase().includes(kw.value.trim().toLowerCase()))))
+/* 模块 / 端筛选：按需求挂的项目模块（选上级模块连下级一起算；端 = 模块所在的端，或整理稿按端汇总里有这个端）；
+   事项自己带模块名的（存量回填）按名称也认 */
+const liveId = r => (r.module_id && scope.flatModules.some(n => n.module_id === r.module_id) ? r.module_id : '')
+const wanted = computed(() => wantedIds(scope))
+const inTerminal = r => !scope.terminal || terminalOfModule(scope, liveId(r)) === scope.terminal || (r.extraction?.terminal_summary?.terminals || []).some(t => t.key === scope.terminal)
+const matchKw = (q, r) => !kw.value.trim() || `${q.question} ${q.reason || ''} ${q.answer || ''} ${r.title}`.toLowerCase().includes(kw.value.trim().toLowerCase())
+const beforeModule = computed(() => all.value.filter(({ q, r }) => inTerminal(r) && matchKw(q, r)))
+const inScope = computed(() => beforeModule.value.filter(({ q, r }) => idMatch(liveId(r), wanted.value) || (!!scope.module && scope.moduleId !== 'none' && q.module === scope.module)))
 const isOpen = q => q.status === 'open', isMust = q => isOpen(q) && (q.level || 'must') === 'must', isSugg = q => isOpen(q) && (q.level || 'must') === 'suggest'
 const counts = computed(() => ({ open: inScope.value.filter(x => isOpen(x.q)).length, must: inScope.value.filter(x => isMust(x.q)).length, suggest: inScope.value.filter(x => isSugg(x.q)).length, done: inScope.value.filter(x => !isOpen(x.q)).length, all: inScope.value.length }))
 const tabs = computed(() => [{ key: 'open', label: '待确认', count: counts.value.open }, { key: 'must', label: '必须', count: counts.value.must }, { key: 'suggest', label: '建议', count: counts.value.suggest }, { key: 'done', label: '已确认', count: counts.value.done }, { key: 'all', label: '全部', count: counts.value.all }])
@@ -50,11 +58,17 @@ const shown = computed(() => {
   return reqs.value.flatMap(r => inScope.value.filter(x => x.r === r && keep(x.q)))
 })
 const page = ref(Math.max(1, +route.query.page || 1))
-const { size, total, rows: pageRows } = usePager(shown, { page, resetOn: [tab, kw, () => scope.project, () => scope.line, () => scope.module] })
+const { size, total, rows: pageRows } = usePager(shown, { page, resetOn: [tab, kw, () => scope.project, () => scope.line, () => scope.module, () => scope.moduleId, () => scope.terminal] })
 const groups = computed(() => groupRows(pageRows.value, x => x.r).map(([r, xs]) => ({ r, qs: xs.map(x => x.q) })))
 watch([tab, page], () => router.replace({ query: { ...route.query, tab: tab.value === 'open' ? undefined : tab.value, page: page.value > 1 ? String(page.value) : undefined } }))
-watch(() => shown.value.length, () => { scope.moduleCounts = null })
-onBeforeUnmount(() => { scope.moduleCounts = null })
+/* 左侧模块树计数：当前页签下各模块直接挂着的事项数（树上连下级一起算），空串 = 需求没挂模块 */
+watch([beforeModule, tab], ([list, f]) => {
+  const keep = q => f === 'all' || (f === 'open' ? isOpen(q) : f === 'must' ? isMust(q) : f === 'suggest' ? isSugg(q) : !isOpen(q))
+  const c = {}
+  for (const { q, r } of list) if (keep(q)) { const id = liveId(r); c[id] = (c[id] || 0) + 1 }
+  scope.moduleIdCounts = list.length ? c : null
+}, { immediate: true })
+onBeforeUnmount(() => { scope.moduleIdCounts = null; if (scope.moduleId === 'none') scope.setModule('') })
 async function run(reqId, fn, msg) { try { await fn(); if (msg) ui.toast(msg); await refreshOne(reqId) } catch (e) { ui.error(e) } }
 const base = r => `/api/v1/requirements/${r.req_id}/questions`
 const answer = (r, q, a) => run(r.req_id, () => api.post(`${base(r)}/${q.q_id}`, { answer: a, reopen: false }), '已确认')
