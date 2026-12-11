@@ -3260,6 +3260,7 @@ async def _import_preview(request: Request, uploads: list[UploadFile], save_key:
             else:
                 parts.append((name, await asyncio.to_thread(parse_cases_file, saved), None))
         except (CaseImportError, UnsafeFileError, UnicodeDecodeError, ValueError) as e:
+            logger.warning("用例文件 {} 解析失败：{}", name, e)   # 提示只回给页面的话事后查不到原因
             raise HTTPException(status_code=400, detail=f"{name}：{e}" if len(uploads) > 1 else str(e))
         finally:
             saved.unlink(missing_ok=True)
@@ -9690,6 +9691,7 @@ async def upload_final_cases(
         try:
             final_cases.extend(await asyncio.to_thread(parse_cases_file, saved))
         except (CaseImportError, UnsafeFileError, UnicodeDecodeError, ValueError) as e:
+            logger.warning("用例文件 {} 解析失败：{}", name, e)   # 提示只回给页面的话事后查不到原因
             raise HTTPException(status_code=400, detail=f"{name}：{e}" if len(uploads) > 1 else str(e))
         names.append(name)
         paths.append(str(saved.relative_to(store.output_dir)))
