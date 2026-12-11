@@ -28,7 +28,7 @@ const rows = computed(() => props.plan.items.filter(i => {
 const { page, size, total, rows: pageRows } = usePager(rows, { resetOn: [module, assignee, result, kw] })
 const cnt = s => props.plan.items.filter(i => s === 'todo' ? !results.value[i.item_id] : s === 'mine' ? i.assignee === auth.me : results.value[i.item_id]?.status === s).length
 const segItems = computed(() => [['', '全部', props.plan.items.length], ['mine', '分配给我', cnt('mine')], ['todo', '本轮未执行', cnt('todo')], ['pass', '通过', cnt('pass')], ['fail', '失败', cnt('fail')], ['blocked', '阻塞', cnt('blocked')], ['skipped', '跳过', cnt('skipped')]])
-const cols = [{ key: 'case_id', title: '编号 / 版本', w: '190px' }, { key: 'title', title: '标题' }, { key: 'module', title: '模块', w: '170px' }, { key: 'priority', title: '优先级', w: '64px' }, { key: 'assignee', title: '执行人', w: '120px' }, { key: 'result', title: '最近结果', w: '160px' }, { key: 'ops', title: '操作', w: '100px' }]
+const cols = [{ key: 'case_id', title: '编号 / 版本', w: '190px' }, { key: 'title', title: '标题' }, { key: 'module', title: '模块', w: '170px' }, { key: 'priority', title: '优先级', w: '64px' }, { key: 'assignee', title: '执行人', w: '120px' }, { key: 'result', title: '最近结果', w: '160px' }, { key: 'ops', title: '操作', w: '132px' }]
 const viewing = ref(null)
 const newer = computed(() => props.plan.items.filter(i => i.drift?.state === 'newer'))
 async function sync(ids) {

@@ -98,8 +98,8 @@ const mindRoot = computed(() => {
 })
 const cur = computed(() => points.value.find(p => p.tp_id === sel.value) || null)
 let located = false
-watch([pagePoints, loading], () => {
-  if (loading.value) return
+watch([pagePoints, loading, tab], () => {   // 带上 tab：从别的页签切回来时选中项被清掉了，要重新选中第一条
+  if (loading.value || tab.value !== 'points') return
   const onPage = pagePoints.value.some(p => p.tp_id === sel.value)
   if (!located) { located = true; if (sel.value && !onPage && shown.value.some(p => p.tp_id === sel.value)) { page.value = pageOf(p => p.tp_id === sel.value); return } }
   if (!cur.value || !onPage) { const first = pagePoints.value[0]; if (first && first.tp_id !== sel.value) sel.value = first.tp_id }

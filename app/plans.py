@@ -265,12 +265,22 @@ def people_summary(plan: dict, run: dict | None = None) -> list[dict]:
     return sorted(people.values(), key=lambda x: (-x["assigned"], -x["executed"], x["username"]))
 
 
+def assignee_counts(plan: dict) -> list[dict]:
+    """按用例分配的执行人及各自条数（多的在前）：计划列表、轮次、执行面板显示「执行人」用。"""
+    counts: dict[str, int] = {}
+    for i in plan["items"]:
+        if i.get("assignee"):
+            counts[i["assignee"]] = counts.get(i["assignee"], 0) + 1
+    return [{"username": u, "count": c} for u, c in sorted(counts.items(), key=lambda x: (-x[1], x[0]))]
+
+
 def plan_summary(plan: dict) -> dict:
     """计划列表行的汇总：用例数 / 已分配数 / 最近一轮执行进度。"""
     latest = plan["runs"][-1] if plan["runs"] else None
     return {
         "cases": len(plan["items"]),
         "assigned": sum(1 for i in plan["items"] if i.get("assignee")),
+        "assignees": assignee_counts(plan),
         "runs": len(plan["runs"]),
         "latest_run": (
             {"run_id": latest["run_id"], "name": latest["name"],

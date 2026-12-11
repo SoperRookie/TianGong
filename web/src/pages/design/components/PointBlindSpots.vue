@@ -106,7 +106,7 @@ const needEdit = a => a === 'to_point' || a === 'to_question'
           <div v-if="err" class="tiny bs-err">{{ err }}</div>
           <div class="row">
             <button type="button" class="btn primary small" :disabled="busy || (needEdit(action) ? !canEdit : !canReview)" @click="submit">{{ action === 'reopen' ? '重开' : '处置' }}</button>
-            <span class="ai tiny muted">转测试点 / 转待确认需 point.edit，其余需 point.review</span>
+            <span class="ai tiny muted">转测试点 / 转待确认需要「测试点编辑」权限，其余需要「测试点审核」权限</span>
           </div>
         </div>
       </template>

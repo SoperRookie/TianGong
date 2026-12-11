@@ -13,7 +13,7 @@ const box = ref(null)
 watch(() => props.modelValue, v => {
   v ? window.addEventListener('keydown', onKey) : window.removeEventListener('keydown', onKey)
   // 打开后自动聚焦第一个 [autofocus]，否则第一个输入控件
-  if (v) nextTick(() => { const el = box.value?.querySelector('[autofocus], input:not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=file]), textarea, select'); el && el.focus() })
+  if (v) nextTick(() => { const el = box.value?.querySelector('[autofocus]') || box.value?.querySelector('input:not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=file]), textarea, select'); el && el.focus() })
 }, { immediate: true })
 onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 </script>

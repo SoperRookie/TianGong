@@ -482,6 +482,48 @@ def fill_point_terminals(analysis: dict | None, force: bool = False) -> int:
     return n
 
 
+def _guessed(analysis: dict | None) -> bool:
+    """这个任务的端是不是只按模块名关键词猜的（没有整理稿章节 → 端的规则：导入的用例 / 脑图、直接上传文档发起的任务）。"""
+    return not ((analysis or {}).get("terminal_rules") or {}).get("sections")
+
+
+def fill_link_terminals(analysis: dict | None, link_terms: dict[str, str]) -> int:
+    """测试点的端跟随所在文档模块归属的项目模块所在的端。返回改了几条。
+
+    左侧模块树的计数按归属算在某个端下面，测试点自己的端要是另一个，选了端就什么都看不到。导入的用例 / 脑图没有需求文档，
+    端只能按模块名关键词猜（「H5/后台配置」会猜成后台，自己起名的端猜不出来是「其他」），所以：
+    - 端是猜的任务（见 _guessed）：有归属的一律按归属模块所在的端；
+    - 端来自整理稿章节的任务：只补没识别出来（「其他」）的。
+    link_terms = {文档模块名: 归属模块所在的端}（没归属、或归属的模块不在任何端下面的不在里面）。
+    这样定的端记 terminal_from="link"，归属变了跟着变、归属没了退回按模块名判定；端到端场景、人工改过端的（terminal_from="manual"）不动。"""
+    if not analysis:
+        return 0
+    rules = analysis.get("terminal_rules") or {}
+    guessed = _guessed(analysis)
+    n = 0
+    for entry in analysis.get("test_points") or []:
+        module = str(entry.get("module") or "")
+        want = link_terms.get(module.strip())
+        for p in entry.get("points") or []:
+            if not isinstance(p, dict) or p.get("source") == E2E or p.get("terminal_from") == "manual":
+                continue
+            linked = p.get("terminal_from") == "link"
+            if want and (linked or guessed or point_terminal(p) == OTHER):
+                if p.get("terminal") != want or not linked:
+                    p["terminal"], p["terminal_from"] = want, "link"
+                    n += 1
+            elif linked:
+                p["terminal"] = terminal_of_module(module, rules.get("sections") or {}, rules.get("titles") or [])
+                p.pop("terminal_from", None)
+                n += 1
+    return n
+
+
+def own_terminal(p: dict) -> str:
+    """测试点自己的端：按归属补上的不算（给归属的自动对应用，免得自己依赖自己）。"""
+    return OTHER if p.get("terminal_from") == "link" else point_terminal(p)
+
+
 def point_terminal(p: dict) -> str:
     return _stored(p.get("terminal")) or (E2E if p.get("source") == E2E else OTHER)
 
@@ -505,14 +547,14 @@ def task_terminal(analysis: dict | None, key: str | None) -> str | None:
     return key if key in terminal_keys() or key in task_terminal_keys(analysis) else None
 
 
-def module_terminals(modules: list[dict]) -> dict[str, str]:
-    """每个模块的端：取模块内测试点的多数端（人工把个别点改到别的端不影响模块归属）。"""
+def module_terminals(modules: list[dict], own: bool = False) -> dict[str, str]:
+    """每个模块的端：取模块内测试点的多数端（人工把个别点改到别的端不影响模块归属）。own=True 时按归属补上的端不算。"""
     out: dict[str, str] = {}
     for entry in modules or []:
         counts: dict[str, int] = {}
         for p in entry.get("points") or []:
             if isinstance(p, dict):
-                t = point_terminal(p)
+                t = own_terminal(p) if own else point_terminal(p)
                 counts[t] = counts.get(t, 0) + 1
         if counts:
             out[str(entry.get("module") or "")] = max(counts, key=lambda k: (counts[k], -_rank(k)))
@@ -573,15 +615,22 @@ def case_terminal(case: dict, point_terms: dict[str, str], module_terms: dict[st
     return classify_name(module) or OTHER
 
 
-def case_terminals(record) -> dict[str, str]:
-    """任务里每条用例的端 {uid: 端}。"""
+def case_terminals(record, link_terms: dict[str, str] | None = None, own: bool = False) -> dict[str, str]:
+    """任务里每条用例的端 {uid: 端}。link_terms 给了（{文档模块名: 归属模块所在的端}）时，用例的端跟随归属模块所在的端
+    （规则同 fill_link_terminals：端是猜的任务一律跟，端来自整理稿的只补「其他」）；
+    own=True 时按归属补上的端不算。"""
     modules = (record.analysis or {}).get("test_points") or []
-    point_terms = {str(p.get("tp_id")): point_terminal(p) for e in modules for p in e.get("points") or []
+    of = own_terminal if own else point_terminal
+    point_terms = {str(p.get("tp_id")): of(p) for e in modules for p in e.get("points") or []
                    if isinstance(p, dict) and p.get("tp_id")}
-    mod_terms = module_terminals(modules)
+    mod_terms = module_terminals(modules, own=own)
+    guessed = _guessed(record.analysis)
     out: dict[str, str] = {}
     for c in (record.result or {}).get("cases") or []:
         uid = str(c.get("uid") or "")
         if uid:
-            out[uid] = case_terminal(c, point_terms, mod_terms)
+            t = case_terminal(c, point_terms, mod_terms)
+            if link_terms and t != E2E and (t == OTHER or guessed):
+                t = link_terms.get(str(c.get("module") or "").strip()) or t
+            out[uid] = t
     return out
