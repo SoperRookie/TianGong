@@ -6757,9 +6757,12 @@ def _req_trace(request: Request, item: dict) -> dict:
 async def list_requirements(
     request: Request, project: str | None = None, status: str = "", keyword: str = "",
     module_id: str = "", version_id: str = "", include_deleted: bool = False, business_line: str = "",
-    source_type: str = "", created_by: str = "", page: int = 1, page_size: int = 0,
+    source_type: str = "", created_by: str = "", page: int = 1, page_size: int = 0, terminal: str = "",
 ) -> dict:
-    """需求列表：筛选（状态 / 模块 / 版本 / 来源类型 / 创建人 / 关键词）与分页。
+    """需求列表：筛选（状态 / 模块 / 端 / 版本 / 来源类型 / 创建人 / 关键词）与分页。
+
+    module_id 按所属项目模块筛选，含其下级模块，none = 没挂模块的；terminal 按端筛选：需求挂的模块在这个端下面，
+    或整理稿按端汇总里有这个端。返回 module_id_counts（其余筛选条件下各模块直接挂着的需求数，空串键 = 没挂模块），供左侧模块树计数。
 
     关键词匹配标题、原文、人工补充、附件文件名与解析文本、待确认事项、模块路径；
     page_size=0（默认）不分页返回全部（对话框等内部调用），列表页传 20 / 50 / 100 / 200；
@@ -6789,11 +6792,24 @@ async def list_requirements(
             parts.append(mstore.path(item["module_id"]) or "")
         return " ".join(str(x) for x in parts if x).lower()
 
+    wanted_modules = {module_id, *mstore.descendants(module_id)} if module_id and module_id != "none" else None
+    terminal = terminal.strip()
+
+    def _module_terminal(mid: str | None) -> str:
+        """模块所在的端（一路往上找到 kind=terminal 的节点），不在任何端下面返回空串。"""
+        seen: set[str] = set()
+        cur = mstore.get(mid) if mid else None
+        while cur and cur["module_id"] not in seen:
+            if cur.get("kind") == "terminal":
+                return cur.get("terminal_key") or cur["name"]
+            seen.add(cur["module_id"])
+            cur = mstore.get(cur.get("parent_id")) if cur.get("parent_id") else None
+        return ""
+
     out = []
+    module_id_counts: dict[str, int] = {}
     for item in scope:
         if status and item["status"] != status:
-            continue
-        if module_id and item.get("module_id") != module_id:
             continue
         if version_id and item.get("version_id") != version_id:
             continue
@@ -6804,6 +6820,16 @@ async def list_requirements(
         if kw and kw not in _haystack(item):
             continue
         v = _req_view(request, item)
+        mod = mstore.get(item["module_id"]) if item.get("module_id") else None
+        own_module = item["module_id"] if mod and not mod.get("deleted_at") else ""
+        if terminal and _module_terminal(own_module) != terminal and not any(
+                t.get("key") == terminal for t in ((v.get("extraction") or {}).get("terminal_summary") or {}).get("terminals") or []):
+            continue
+        module_id_counts[own_module] = module_id_counts.get(own_module, 0) + 1
+        if module_id == "none" and own_module:
+            continue
+        if wanted_modules is not None and own_module not in wanted_modules:
+            continue
         v.pop("raw_text", None)
         v.pop("analysis", None)
         v.pop("analysis_history", None)
@@ -6819,7 +6845,7 @@ async def list_requirements(
         pages, page = 1, 1
     return {"requirements": out, "statuses": REQ_STATUSES, "source_types": SOURCE_TYPES,
             "total": total, "page": page, "page_size": page_size or total, "pages": pages,
-            "status_counts": status_counts, "creators": creators}
+            "status_counts": status_counts, "creators": creators, "module_id_counts": module_id_counts}
 
 
 @router.post("/api/v1/requirements")
@@ -9784,10 +9810,12 @@ async def list_tasks(
     if created_by is not None:
         records = [r for r in records if r.created_by == created_by]
     records = records[:limit]
+    trees: dict = {}
     return {
         "tasks": [
             {
                 "task_id": r.task_id,
+                **_task_scope(request, r, trees),
                 "status": r.status,
                 "progress": r.progress,
                 "created_at": r.created_at,
@@ -10391,6 +10419,21 @@ async def get_task(request: Request, task_id: str) -> dict:
             "point_terminals": point_terminal_stats((record.analysis or {}).get("test_points") or [], _generated_tp_ids(record)),
             "case_terminals": case_terms,
             "module_links": _task_module_links(request, record)}
+
+
+def _task_scope(request: Request, record: TaskRecord, trees: dict) -> dict:
+    """任务落在项目模块树的哪些模块、哪些端上（任务列表按左侧模块树筛选与计数用）：
+    module_ids 测试点 / 用例归属的项目模块，unlinked 是否有没归属的，terminals 测试点与用例的端。trees 为按项目缓存的模块清单。"""
+    from app.module_links import link_terminals
+    from app.terminals import case_terminals, point_terminal
+
+    links = _task_module_links(request, record, trees)
+    tree = trees[(record.context or {}).get("project") or ""]
+    terms = set(case_terminals(record, link_terminals(links, tree)).values())
+    for entry in (record.analysis or {}).get("test_points") or []:
+        terms.update(point_terminal(p) for p in entry.get("points") or [] if isinstance(p, dict))
+    return {"module_ids": sorted({v["module_id"] for v in links.values() if v["module_id"]}),
+            "unlinked": any(not v["module_id"] for v in links.values()), "terminals": sorted(terms)}
 
 
 def _link_terminals(request: Request, record: TaskRecord) -> dict[str, str]:

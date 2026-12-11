@@ -14,7 +14,8 @@ import { PageHeading, TgPanel, TgTable, TgBadge, TgSeg, TgDialog, TgDropdown, Tg
 import TaskNewDialog from './components/TaskNewDialog.vue'
 import TaskManualDialog from './components/TaskManualDialog.vue'
 import WbImportDialog from './components/WbImportDialog.vue'
-import { taskTitle, progressText, resumeLabel, retryToast, moduleCounts, moduleMatch } from './components/taskUtils'
+import { taskTitle, progressText, resumeLabel, retryToast } from './components/taskUtils'
+import { taskInScope, taskNodeCounts } from './components/moduleLinks'
 
 const route = useRoute(), router = useRouter(), scope = useScopeStore(), auth = useAuthStore(), ui = useUiStore(), badge = useBadgeStore()
 const status = ref(route.query.status || '')
@@ -69,22 +70,6 @@ const wbInfo = computed(() => {
 })
 onMounted(() => { if (!badge.wb) badge.refresh(true) })
 
-// 模块 / 端筛选：模块优先用项目用例行推断，不够时按需拉任务详情（缓存）
-const details = ref({})
-async function ensureDetails(list) {
-  const todo = list.filter(t => !details.value[t.task_id] && !t.deleted_at).slice(0, 80)
-  await Promise.all(todo.map(async t => {
-    try {
-      const d = await api.get(`/api/v1/tasks/${t.task_id}`)
-      const modules = new Set([...((d.analysis || {}).test_points || []).map(m => m.module), ...((d.result || {}).cases || []).map(c => c.module)].filter(Boolean))
-      const terms = new Set([...(d.point_terminals || []).map(x => x.key), ...Object.values(d.case_terminals || {})])
-      details.value = { ...details.value, [t.task_id]: { modules, terms } }
-    } catch { details.value = { ...details.value, [t.task_id]: { modules: new Set(), terms: new Set() } } }
-  }))
-}
-watch([() => scope.module, () => scope.terminal, tasks], ([m, t, list]) => { if ((m || t) && list.length) ensureDetails(list) }, { immediate: true })
-const modulesOf = t => details.value[t.task_id]?.modules || caseInfo.value[t.task_id]?.modules || new Set()
-
 // ---- 筛选 ----
 const matchStatus = (t, v) => {
   if (!v) return !t.deleted_at
@@ -107,8 +92,7 @@ const matchKw = (t) => {
 }
 const filtered = computed(() => tasks.value.filter(t => matchStatus(t, status.value) && matchFilter(t) && matchKw(t)
   && (!creator.value || t.created_by === creator.value)
-  && (!scope.module || [...modulesOf(t)].some(m => moduleMatch(m, scope.module)))
-  && (!scope.terminal || (details.value[t.task_id]?.terms || new Set()).has(scope.terminal))))
+  && taskInScope(t, scope)))   // 左侧选中的端 / 模块：按任务归属的项目模块与端
 const pageRows = computed(() => filtered.value.slice((page.value - 1) * size.value, page.value * size.value))
 const creators = computed(() => [...new Set(tasks.value.map(t => t.created_by).filter(Boolean))].sort())
 const segItems = computed(() => {
@@ -129,13 +113,10 @@ watch(() => route.query, q => {
 })
 
 // 模块树计数（按任务数）
-watch([tasks, caseInfo, details], ([list]) => {
-  if (!scope.project || !list.length) { scope.moduleCounts = null; return }
-  const names = []
-  for (const t of list) if (!t.deleted_at) names.push(...modulesOf(t))
-  scope.moduleCounts = moduleCounts(names, scope.flatModules)
+watch([tasks, () => scope.flatModules, () => scope.terminal], ([list]) => {
+  scope.moduleNodeCounts = scope.project && list.length ? taskNodeCounts(list.filter(t => !t.deleted_at), scope) : null
 }, { immediate: true })
-onBeforeUnmount(() => { scope.moduleCounts = null; clearInterval(timer) })
+onBeforeUnmount(() => { scope.moduleNodeCounts = null; if (scope.moduleId === 'none') scope.setModule(''); clearInterval(timer) })
 
 // 执行中任务轮询
 let timer = null

@@ -16,6 +16,7 @@ export const useScopeStore = defineStore('scope', {
     terminal: '',            // 端筛选（key；'' = 全部）
     moduleCounts: null,      // 页面可写入 {模块名: 数量} 用于树上计数
     moduleIdCounts: null,    // 页面可写入 {模块 id: 直接归到它的数量, '': 未归属数量}；树上显示时连下级一起算，优先于 moduleCounts
+    moduleNodeCounts: null,  // 页面可写入 { byNode: {模块 id: 数量（已含下级）}, total, unlinked }：按「任务数」这类不能把下级简单相加的计数，优先于前两个
     pickerOpen: false,
   }),
   getters: {
@@ -56,7 +57,7 @@ export const useScopeStore = defineStore('scope', {
       this.project = name || ''
       const p = this.projects.find(x => x.project === name)
       if (p) this.line = p.business_line || ''
-      this.module = ''; this.moduleId = ''; this.terminal = ''; this.moduleCounts = null; this.moduleIdCounts = null
+      this.module = ''; this.moduleId = ''; this.terminal = ''; this.moduleCounts = null; this.moduleIdCounts = null; this.moduleNodeCounts = null
       if (persist) { localStorage.setItem('tg_project', this.project); localStorage.setItem('tg_line', this.line) }
       if (this.project) this.loadModules(); else this.modules = { tree: [], deleted: [], max_depth: 5 }
     },
