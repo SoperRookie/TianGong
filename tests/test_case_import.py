@@ -172,7 +172,9 @@ def test_zentao_xls_其实是html表格(tmp_path):
     assert cases[0]["steps"][1]["action"] == "输入正确账号密码"
 
 
-def test_二进制xls给出明确提示(tmp_path):
+def test_二进制xls给出明确提示(tmp_path, monkeypatch):
+    """旧版二进制 xls 交 LibreOffice 转成 xlsx 再读；服务器没装或转不了时提示另存。"""
+    monkeypatch.setattr("app.parsers.convert.soffice_path", lambda: None)
     path = tmp_path / "old.xls"
     path.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 64)
     with pytest.raises(CaseImportError, match="xlsx 或 csv"):
@@ -233,3 +235,60 @@ def test_zentao_export_extra_columns_not_mistaken(tmp_path):
     assert case["case_id"] == "145488" and case["keywords"] == "功能用例" and case["module"] == "游戏/百家乐"
     assert case["priority"] == "P1"
     assert case["steps"] == [{"action": "下注", "expected": "下注成功"}, {"action": "切桌", "expected": "玩法不变"}]
+
+
+def test_表格按内容识别_扩展名不对也能导(tmp_path):
+    """扩展名是 .xlsx 但内容不是 xlsx 的文件（HTML 表格 / CSV / 制表符分隔文本），以及内容是 xlsx 但扩展名是 .xls 的，都按内容读。"""
+    import shutil
+
+    head = "<tr>" + "".join(f"<th>{h}</th>" for h in _ZENTAO_HEADERS) + "</tr>"
+    body = "".join("<tr>" + "".join(f"<td>{c.replace(chr(10), '<br />')}</td>" for c in r) + "</tr>" for r in _zentao_rows())
+    html = tmp_path / "a1b2c3d4_禅道导出.xlsx"
+    html.write_text(f"<html><body><table>{head}{body}</table></body></html>", encoding="utf-8")
+    assert len(parse_cases_file(html)) == 3
+
+    as_csv = tmp_path / "其实是csv.xlsx"
+    as_csv.write_text("所属模块,用例标题,步骤,预期\n登录,正确账号密码登录,1. 输入账号密码,1. 登录成功\n", encoding="utf-8-sig")
+    assert [c["title"] for c in parse_cases_file(as_csv)] == ["正确账号密码登录"]
+    as_tsv = tmp_path / "制表符分隔.xlsx"
+    as_tsv.write_text("所属模块\t用例标题\t步骤\t预期\n登录\t密码错误提示\t1. 输入错误密码\t1. 提示密码错误\n", encoding="utf-8")
+    assert [c["title"] for c in parse_cases_file(as_tsv)] == ["密码错误提示"]
+
+    real = export_excel(_cases(), tmp_path / "历史用例.xlsx")
+    renamed = tmp_path / "历史用例.xls"
+    shutil.copyfile(real, renamed)
+    assert len(parse_cases_file(renamed)) == len(parse_cases_file(real))
+
+    junk = tmp_path / "a1b2c3d4_加密过.xlsx"
+    junk.write_bytes(bytes(range(256)) * 8)
+    with pytest.raises(CaseImportError, match="^加密过.xlsx 不是有效的 Excel 文件.*另存为 xlsx 或 csv"):
+        parse_cases_file(junk)
+
+
+def test_xlsx当前工作表不是用例表时取认得出标题列的那张(tmp_path):
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    note = wb.active
+    note.title = "填写说明"
+    note.append(["本模板用于导入用例"])
+    ws = wb.create_sheet("用例")
+    ws.append(["所属模块", "用例标题", "步骤", "预期"])
+    ws.append(["登录", "正确账号密码登录", "1. 输入账号密码", "1. 登录成功"])
+    path = tmp_path / "带说明页.xlsx"
+    wb.save(path)
+    assert [c["title"] for c in parse_cases_file(path)] == ["正确账号密码登录"]
+
+
+def test_旧版xls改名成xlsx_转换后导入(tmp_path):
+    """真正的旧版 Excel 改了扩展名（生产上报「不是有效的压缩文档」的那种）：按内容识别出来，转成 xlsx 再读。"""
+    from app.parsers.convert import convert, soffice_path
+
+    if soffice_path() is None:
+        pytest.skip("本机没有 LibreOffice")
+    real = export_excel(_cases(), tmp_path / "历史用例.xlsx")
+    old = convert(real, "xls")
+    disguised = tmp_path / "用例.xlsx"
+    disguised.write_bytes(old.read_bytes())
+    assert disguised.read_bytes()[:4] == b"\xd0\xcf\x11\xe0"
+    assert [c["title"] for c in parse_cases_file(disguised)] == [c["title"] for c in parse_cases_file(real)]

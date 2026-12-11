@@ -58,14 +58,10 @@ def parse_cases_file(path: str | Path) -> list[dict]:
     """按扩展名解析存量用例文件，返回规范化用例字典列表。"""
     path = Path(path)
     suffix = path.suffix.lower()
-    if suffix == ".xlsx":
-        return _parse_xlsx(path)
-    if suffix == ".csv":
-        return _parse_csv(path)
     if suffix == ".xmind":
         return _parse_xmind(path)
-    if suffix in (".xls", ".html", ".htm"):
-        return _parse_html_table(path)
+    if suffix in (".xlsx", ".csv", ".xls", ".html", ".htm"):
+        return _rows_to_cases(_table_rows(path), _shown(path))
     raise CaseImportError(f"不支持的用例文件格式 {suffix}，当前支持: .xlsx / .csv / .xmind / 禅道导出的 .xls")
 
 
@@ -105,7 +101,7 @@ def parse_bugs_file(path: str | Path) -> list[dict]:
     suffix = path.suffix.lower()
     if suffix not in (".xlsx", ".csv", ".xls", ".html", ".htm"):
         raise CaseImportError(f"不支持的缺陷文件格式 {suffix}，当前支持: .xlsx / .csv / 禅道导出的 .xls")
-    return _rows_to_bugs(_table_rows(path), path.name)
+    return _rows_to_bugs(_table_rows(path), _shown(path))
 
 
 def _rows_to_bugs(rows: list[list[str]], filename: str) -> list[dict]:
@@ -163,20 +159,111 @@ def render_bug_chunk(bug: dict) -> str:
     return "\n".join(lines)
 
 
+_UPLOAD_PREFIX_RE = re.compile(r"^[0-9a-f]{8}_")
+
+
+def _shown(path: Path) -> str:
+    """提示里用的文件名：去掉上传落盘时加的随机前缀。"""
+    return _UPLOAD_PREFIX_RE.sub("", path.name)
+
+
 def _table_rows(path: Path) -> list[list[str]]:
-    """xlsx / csv / 禅道 HTML 伪 xls → 二维文本表（首行为表头），用例与缺陷导入共用。"""
+    """xlsx / xls / csv → 二维文本表（首行为表头），用例与缺陷导入共用。
+
+    表格按文件内容而不是扩展名读：扩展名是 .xlsx 的文件常常不是真的 xlsx——旧版 Excel（.xls）直接改了扩展名、
+    系统导出的 HTML 表格或 CSV 起了个 .xlsx 的名字——原来这些一律报「不是有效的压缩文档」导不进来。"""
+    from app.parsers.convert import sniff_real_format
+
     suffix = path.suffix.lower()
-    if suffix == ".xlsx":
-        from app.parsers.base import check_zip_safety
-
-        check_zip_safety(path)
-        ws = load_workbook(path, read_only=True, data_only=True).active
-        return [[_clean_cell(c) for c in row] for row in ws.iter_rows(values_only=True)]
     if suffix == ".csv":
-        from app.parsers.base import read_text_any
-
-        return [[_clean_cell(c) for c in row] for row in csv.reader(io.StringIO(read_text_any(path)))]
+        return _csv_rows(path)
+    kind = sniff_real_format(path)
+    if kind == "zip":
+        return _xlsx_rows(path)
+    if kind == "ole":           # 真正的旧版二进制 Excel：交 LibreOffice 转成 xlsx 再读
+        return _xlsx_rows(_ole_to_xlsx(path))
+    if kind == "html":          # 禅道旧版「导出 Excel」等：其实是 HTML 表格
+        return _html_table_rows(path)
+    if kind == "text" and suffix in (".xlsx", ".xls"):
+        return _csv_rows(path)
+    if suffix == ".xlsx":
+        raise CaseImportError(
+            f"{_shown(path)} 不是有效的 Excel 文件：内容既不是 xlsx / xls，也不是 CSV 或 HTML 表格，"
+            "可能被加密软件加密过或文件已损坏；请用 Excel / WPS 打开后另存为 xlsx 或 csv 格式再导入")
     return _html_table_rows(path)
+
+
+def _csv_rows(path: Path) -> list[list[str]]:
+    from app.parsers.base import read_text_any
+
+    text = read_text_any(path)
+    head = text[:4096]
+    delimiter = "\t" if head.count("\t") > head.count(",") else ","   # 另存为「文本（制表符分隔）」的也认
+    return [[_clean_cell(c) for c in row] for row in csv.reader(io.StringIO(text), delimiter=delimiter)]
+
+
+def _xlsx_rows(path: Path) -> list[list[str]]:
+    """读 xlsx：取当前工作表；它的表头里认不出标题列时（当前表是说明页 / 空表），改取第一个认得出标题列的工作表。"""
+    from app.parsers.base import ZIP_SUFFIXES, check_zip_safety
+
+    if path.suffix.lower() not in ZIP_SUFFIXES:      # 内容是 xlsx、扩展名不是：安全检查按后缀判断，换个名字再查
+        import shutil
+        import tempfile
+
+        renamed = Path(tempfile.mkdtemp(prefix="tg-import-")) / f"{path.stem}.xlsx"
+        shutil.copyfile(path, renamed)
+        try:
+            return _xlsx_rows(renamed)
+        finally:
+            shutil.rmtree(renamed.parent, ignore_errors=True)
+    check_zip_safety(path)
+    try:
+        wb = load_workbook(path, read_only=True, data_only=True)
+    except (zipfile.BadZipFile, KeyError, OSError) as e:
+        raise CaseImportError(f"{_shown(path)} 打不开（{e}）；请用 Excel / WPS 打开后另存为 xlsx 或 csv 格式再导入")
+    try:
+        first: list[list[str]] | None = None
+        for ws in sorted(wb.worksheets, key=lambda w: w is not wb.active):
+            if hasattr(ws, "reset_dimensions"):
+                ws.reset_dimensions()   # 有的工具导出的表范围信息不对（只写 A1），不重置就只能读到一格
+            rows = [[_clean_cell(c) for c in row] for row in ws.iter_rows(values_only=True)]
+            if first is None:
+                first = rows
+            head = next((r for r in rows if any(str(c).strip() for c in r)), [])
+            if any(_header_field(str(h).strip()) == "title" for h in head if str(h).strip()):
+                return rows
+        return first or []
+    finally:
+        wb.close()
+
+
+def _ole_to_xlsx(path: Path) -> Path:
+    """旧版二进制 Excel（OLE2）→ xlsx。设了打开密码的 xlsx 也是这种文件头，单独提示。"""
+    import shutil
+    import tempfile
+
+    from app.parsers.base import UnsupportedFormatError
+    from app.parsers.convert import convert
+
+    name = _shown(path)
+    try:
+        import olefile
+
+        with olefile.OleFileIO(str(path)) as ole:
+            encrypted = ole.exists("EncryptedPackage")
+    except Exception:  # noqa: BLE001 - 读不出目录不影响后面的转换尝试
+        encrypted = False
+    if encrypted:
+        raise CaseImportError(f"{name} 设了打开密码（或被加密软件加密），读不了；请去掉密码后另存为 xlsx 或 csv 格式再导入")
+    src = Path(tempfile.mkdtemp(prefix="tg-import-")) / f"{path.stem}.xls"
+    shutil.copyfile(path, src)
+    try:
+        return convert(src, "xlsx")
+    except UnsupportedFormatError as e:
+        raise CaseImportError(f"{name} 是旧版 Excel（.xls）格式，没能自动转换（{str(e)[:120]}）；"
+                              "请用 Excel / WPS 打开后另存为 xlsx 或 csv 格式再导入") from None
+    finally:
+        shutil.rmtree(src.parent, ignore_errors=True)
 
 
 def render_case_chunk(case: dict, with_id: bool = True) -> str:
@@ -204,14 +291,6 @@ def render_case_chunk(case: dict, with_id: bool = True) -> str:
 
 
 # ---- 表格（Excel / CSV）----
-
-
-def _parse_xlsx(path: Path) -> list[dict]:
-    return _rows_to_cases(_table_rows(path), path.name)
-
-
-def _parse_html_table(path: Path) -> list[dict]:
-    return _rows_to_cases(_html_table_rows(path), path.name)
 
 
 def _html_table_rows(path: Path) -> list[list[str]]:
@@ -273,10 +352,6 @@ def _html_table_rows(path: Path) -> list[list[str]]:
     if not parser.rows:
         raise CaseImportError(f"{path.name} 未找到表格内容（禅道导出请选择 xlsx 或 csv 格式）")
     return parser.rows
-
-
-def _parse_csv(path: Path) -> list[dict]:
-    return _rows_to_cases(_table_rows(path), path.name)
 
 
 # 禅道「导出用例」里不属于用例内容的列：执行情况、统计数（B 缺陷数 / R 执行次数 / S 步骤数）与管理信息。
