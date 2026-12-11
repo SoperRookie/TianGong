@@ -37,7 +37,7 @@ const tabs = computed(() => [
   { key: 'items', label: '用例清单', count: plan.value?.items.length || 0 }, { key: 'candidates', label: '候选池' }, { key: 'assign', label: '分配', count: plan.value?.summary?.assigned || 0 },
   { key: 'runs', label: '执行轮次', count: plan.value?.runs.length || 0 }, { key: 'report', label: '测试报告', count: (plan.value?.runs || []).filter(r => r.report).length || null }, { key: 'attachments', label: '附件', count: attCount.value || null },
 ])
-function go(tab, runId) { router.replace({ name: 'plan-detail', params: { id: id.value, sub: tab }, query: runId ? { ...route.query, run: runId } : route.query }) }
+function go(tab, runId) { return router.replace({ name: 'plan-detail', params: { id: id.value, sub: tab }, query: runId ? { ...route.query, run: runId } : route.query }) }
 const runQuery = computed(() => String(route.query.run || ''))
 function pickRun(rid) { if (rid && rid !== runQuery.value) router.replace({ query: { ...route.query, run: rid } }) }
 
@@ -49,7 +49,7 @@ const primary = computed(() => {
   if (!p.items.length) return canManage.value ? { label: '＋ 加入用例', act: () => go('candidates') } : null
   if (active.value) return canRun.value ? { label: '继续执行', act: () => router.push({ name: 'exec-panel', params: { id: id.value, rid: active.value.run_id } }) } : null
   if (p.status === 'archived') return null
-  return canRun.value ? { label: '开始执行', act: () => { go('runs'); nextTick(() => runsPane.value?.openNew?.()) } } : null
+  return canRun.value ? { label: '开始执行', act: async () => { await go('runs'); await nextTick(); runsPane.value?.openNew?.() } } : null   // 等页签切过去、轮次面板挂上再弹「开始新一轮」
 })
 const formOpen = ref(false)
 async function setStatus(s, label) { try { await api.put(`/api/v1/plans/${id.value}`, { status: s }); ui.toast(`已置为${label}`); reload(true) } catch (e) { ui.error(e) } }

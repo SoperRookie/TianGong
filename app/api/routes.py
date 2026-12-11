@@ -2230,7 +2230,7 @@ async def confirm_task(request: Request, task_id: str, body: ConfirmBody | None 
     _ai_ctx(request, record)
     async_mode = bool(body and body.async_mode)
     terminal = (body.terminal or "").strip() if body else ""
-    if fill_point_terminals(record.analysis):
+    if _fill_terminals(request, record):
         store.save(record)
     if terminal and not task_terminal(record.analysis, terminal):   # 端清单里的端，或这个任务里文档自有的端
         raise HTTPException(status_code=400, detail=f"未知的端：{terminal}")
@@ -9151,17 +9151,25 @@ async def backfill_all_knowledge(request: Request) -> dict:
     return {"projects": picked, "skipped": skipped}
 
 
+# 用例来源归类（用例库的来源列与筛选）：AI 编写 / 人工编写 / 导入
+CASE_SOURCE_KINDS = {"ai": "ai", "ai_fix": "ai", "manual": "manual", "copy": "manual", "final": "manual", "import": "import"}
+
+
 @router.get("/api/v1/cases")
 async def list_all_cases(
     request: Request, project: str | None = None, module: str = "", priority: str = "",
     review: str = "", keyword: str = "", page: int = 1, page_size: int = 20, business_line: str = "",
     exec_status: str = "", created_by: str = "", module_id: str = "",
+    case_id: str = "", title: str = "", keywords: str = "", steps: str = "", source: str = "",
 ) -> dict:
     """全库用例列表（测试用例页）：只收录审核通过的正式用例——待审核 / 已驳回 / 草稿用例留在各自任务的用例审核页，
     不进入用例中心；跨项目/任务聚合，支持筛选与分页（20/50/100/200，默认 20）。
 
     筛选：模块 / 优先级 / 最新执行状态（exec_status=none 未执行，pass / fail / blocked / skipped）/ 创建人 /
     关键词（编号、标题、模块、关键词、前置条件、备注、来源测试点、步骤与预期）。
+    分项查询（都是包含匹配、不分大小写，与上面的筛选一起按「且」组合）：case_id 编号 / title 标题 / keywords 用例关键词 /
+    steps 前置条件、步骤与预期；每一项里用空格、逗号、顿号隔开的几个词要同时命中。
+    source 来源：ai（AI 编写：生成与 AI 修改）/ manual（人工编写：人工新增、复制、终稿）/ import（导入）。
     每条带归属的项目模块 module_id / module_path / module_match（见 app/module_links.py）；module_id 按项目模块筛选
     （含其下级模块，none = 未归属）。
     返回 module_counts（当前项目范围各模块正式用例数）、module_id_counts（按归属的项目模块计数，空串键 = 未归属）
@@ -9198,6 +9206,31 @@ async def list_all_cases(
         module_id_counts[r["module_id"]] = module_id_counts.get(r["module_id"], 0) + 1
     modules = sorted(module_counts)
     creators = sorted({r["created_by"] for r in rows if r.get("created_by")})
+    source_counts: dict[str, int] = {}
+    for r in rows:
+        r["source_kind"] = CASE_SOURCE_KINDS.get(r.get("source") or "ai", "manual")
+        source_counts[r["source_kind"]] = source_counts.get(r["source_kind"], 0) + 1
+    if source:
+        if source not in ("ai", "manual", "import"):
+            raise HTTPException(status_code=400, detail="source 仅支持 ai / manual / import")
+        rows = [r for r in rows if r["source_kind"] == source]
+
+    def _terms(text: str) -> list[str]:
+        return [t for t in re.split(r"[\s,，、;；]+", text.strip().lower()) if t]
+
+    def _steps_text(r: dict) -> str:
+        parts = [r.get("precondition", "")]
+        for st in r.get("steps") or []:
+            if isinstance(st, dict):
+                parts.extend([st.get("action", ""), st.get("expected", "")])
+        return " ".join(str(x) for x in parts if x).lower()
+
+    for terms, getter in ((_terms(case_id), lambda r: str(r["case_id"] or "").lower()),
+                          (_terms(title), lambda r: str(r["title"] or "").lower()),
+                          (_terms(keywords), lambda r: str(r["keywords"] or "").lower()),
+                          (_terms(steps), _steps_text)):
+        if terms:
+            rows = [r for r in rows if all(t in getter(r) for t in terms)]
     if module:
         rows = [r for r in rows if r["module"] == module]
     if module_id == NONE:
@@ -9236,6 +9269,7 @@ async def list_all_cases(
         "cases": rows[start:start + page_size],
         "total": total, "page": page, "page_size": page_size, "pages": pages,
         "modules": modules, "module_counts": module_counts, "module_id_counts": module_id_counts, "creators": creators,
+        "source_counts": source_counts,
     }
 
 
@@ -10340,19 +10374,38 @@ async def get_task(request: Request, task_id: str) -> dict:
     from app.terminals import case_terminals, fill_point_terminals, point_terminal_stats, task_terminal_keys, terminal_options
 
     record = _task(request, task_id, "case.view")
-    if fill_point_terminals(record.analysis):   # 旧任务 / 新增的点按模块补端（幂等）
+    if _fill_terminals(request, record):   # 旧任务 / 新增的点按模块补端（幂等）
         request.app.state.tasks.save(record)
     pending = _points_pending_generation(record) if record.status == "completed" else []
+    case_terms = case_terminals(record, _link_terminals(request, record))
     return {**record.model_dump(exclude={"checkpoint", "quality_cache"}), "editing": _active_editing(request.app, task_id),
             "error_kind": _error_kind(record.error), "resume": _resume_info(record),
             "progress_detail": _progress_detail(request.app.state.tasks, record),
             "blind_spots": blind_spot_entities(record), "dup_pairs": dup_pair_entities(record),
             "case_dup_pairs": dup_pair_entities(record, "cases"),
             "points_pending_generation": [p["tp_id"] for tp in pending for p in tp["points"]],
-            "terminals": terminal_options(task_terminal_keys(record.analysis)),   # 端清单 + 这个任务里文档自有的端
+            # 端清单 + 这个任务里文档自有的端 + 用例跟随模块归属得到的项目里的端
+            "terminals": terminal_options([*task_terminal_keys(record.analysis), *case_terms.values()]),
             "point_terminals": point_terminal_stats((record.analysis or {}).get("test_points") or [], _generated_tp_ids(record)),
-            "case_terminals": case_terminals(record),
+            "case_terminals": case_terms,
             "module_links": _task_module_links(request, record)}
+
+
+def _link_terminals(request: Request, record: TaskRecord) -> dict[str, str]:
+    """{文档模块名: 归属的项目模块所在的端}（见 app/module_links.py）。"""
+    from app.module_links import link_terminals, project_nodes, task_links
+
+    tree = project_nodes(request.app.state.modules, (record.context or {}).get("project") or "")
+    return link_terminals(task_links(record, tree), tree)
+
+
+def _fill_terminals(request: Request, record: TaskRecord) -> bool:
+    """给测试点补端（幂等）：没有端的按模块名 / 整理稿章节，仍是「其他」的按归属的项目模块所在的端。有改动返回 True（调用方保存）。"""
+    from app.terminals import fill_link_terminals, fill_point_terminals
+
+    n = fill_point_terminals(record.analysis)
+    n += fill_link_terminals(record.analysis, _link_terminals(request, record))
+    return bool(n)
 
 
 def _task_module_links(request: Request, record: TaskRecord, trees: dict | None = None) -> dict[str, dict]:
@@ -10533,7 +10586,7 @@ async def export_points(request: Request, task_id: str, scope: str = "all", fmt:
     terminal = (terminal or "").strip()
 
     record = _task(request, task_id, "case.export")
-    if fill_point_terminals(record.analysis):
+    if _fill_terminals(request, record):
         request.app.state.tasks.save(record)
     if terminal and not task_terminal(record.analysis, terminal):   # 端清单里的端，或这个任务里文档自有的端
         raise HTTPException(status_code=400, detail=f"未知的端：{terminal}")
@@ -10585,7 +10638,8 @@ async def download_file(request: Request, task_id: str, fmt: str, scope: str = "
     if fmt not in _MEDIA_TYPES:
         raise HTTPException(status_code=404, detail=f"不支持的导出格式: {fmt}")
     terminal = (terminal or "").strip()
-    if terminal and not task_terminal(record.analysis, terminal):   # 端清单里的端，或这个任务里文档自有的端
+    # 端清单里的端、这个任务里文档自有的端，或用例跟随模块归属得到的项目里的端
+    if terminal and not task_terminal(record.analysis, terminal) and terminal not in _link_terminals(request, record).values():
         raise HTTPException(status_code=400, detail=f"未知的端：{terminal}")
     if scope == "approved" or terminal or (fmt == "xmind" and layout == "compact"):
         path = await _export_task_files(request, record, approved_only=(scope == "approved"), fmt=fmt,
@@ -10626,7 +10680,7 @@ async def _export_task_files(request: Request, record: TaskRecord, approved_only
         cases = [c for c in result.cases if (record.case_reviews.get(c.uid) or {}).get("status") == "approved"] \
             if approved_only else list(result.cases)
         if terminal:
-            terms = case_terminals(record)
+            terms = case_terminals(record, _link_terminals(request, record))
             cases = [c for c in cases if terms.get(c.uid) == terminal]
             root_title = f"{root_title} · {label_of(terminal)}"
         if not cases:

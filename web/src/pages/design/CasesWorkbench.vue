@@ -97,7 +97,7 @@ const mindRoot = computed(() => {
 })
 const cur = computed(() => cases.value.find(c => c.uid === sel.value) || null)
 let located = false
-watch([pageCases, loading], () => {
+watch([pageCases, loading, tab], () => {   // 带上 tab：从别的页签切回来时重新选中第一条
   if (loading.value || tab.value !== 'cases') return
   const onPage = pageCases.value.some(c => c.uid === sel.value)
   if (!located) { located = true; if (sel.value && !onPage && shown.value.some(c => c.uid === sel.value)) { page.value = pageOf(c => c.uid === sel.value); return } }

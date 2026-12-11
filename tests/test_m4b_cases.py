@@ -185,6 +185,21 @@ async def test_用例中心筛选_执行状态_创建人_关键词覆盖步骤(c
     assert (await client.get("/api/v1/cases", params={"project": "P", "keyword": "锁定时长"})).json()["total"] == 1
     assert (await client.get("/api/v1/cases", params={"project": "P", "keyword": "未注册"})).json()["total"] == 1
     assert (await client.get("/api/v1/cases", params={"project": "P", "keyword": "不存在"})).json()["total"] == 0
+    # 分项查询：编号 / 标题 / 关键词 / 步骤各查各的，几项一起按「且」组合；一项里多个词要同时命中
+    q = lambda **kw: client.get("/api/v1/cases", params={"project": "P", **kw})
+    assert [c["title"] for c in (await q(title="登录")).json()["cases"]] == ["正常登录"]
+    assert (await q(title="锁定")).json()["total"] == 1 and (await q(title="验证码")).json()["total"] == 0   # 标题只查标题，不查步骤
+    assert (await q(keywords="登录")).json()["total"] == 1 and (await q(keywords="锁定")).json()["total"] == 0  # 关键词只查关键词字段
+    assert (await q(steps="验证码")).json()["total"] == 1 and (await q(steps="未注册")).json()["total"] == 1     # 步骤含前置条件
+    assert (await q(steps="手机号 验证码")).json()["total"] == 1 and (await q(steps="手机号，密码")).json()["total"] == 0
+    assert (await q(case_id="tc-登录-002")).json()["total"] == 1 and (await q(case_id="登录")).json()["total"] == 2
+    assert (await q(case_id="登录", priority="P0")).json()["total"] == 1 and (await q(case_id="登录", title="锁定", steps="连续")).json()["total"] == 1
+    assert (await q(case_id="登录", title="锁定", keywords="登录")).json()["total"] == 0
+    # 来源：人工新增的归「人工编写」；每条带 source / source_kind，source_counts 是筛选前的分布
+    r = (await q(source="manual")).json()
+    assert r["total"] == 3 and r["source_counts"] == {"manual": 3} and all(c["source"] == "manual" and c["source_kind"] == "manual" for c in r["cases"])
+    assert (await q(source="ai")).json()["total"] == 0 and (await q(source="ai")).json()["source_counts"] == {"manual": 3}
+    assert (await q(source="x")).status_code == 400
     # 模块筛选不影响 module_counts（下拉始终显示全量条数）
     r = (await client.get("/api/v1/cases", params={"project": "P", "module": "注册"})).json()
     assert r["total"] == 1 and r["module_counts"] == {"登录": 2, "注册": 1}
