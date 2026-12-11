@@ -260,7 +260,7 @@ const dupAct = ({ key, action, note }) => tool(action === 'ignore' ? '忽略重�
 const dupDelete = async id => { const c = byId(id); if (c) await remove(c) }
 const addCase = body => tool('新增用例', () => post('/cases', body), r => { newOpen.value = false; filter.value = 'draft'; select(r.case.uid); return `已新增 ${r.case.case_id}（草稿，提交评审后进入待审核）` })
 const importNote = r => [`已导入 ${r.imported} 条草稿`, r.points_imported ? `${r.points_imported} 条没有步骤的作为测试点导入` + (r.ai_filling ? `（${r.ai_filling} 条 AI 正在补齐，完成后进入待审）` : '（在测试点审核页待审核）') : '', r.duplicates ? `${r.duplicates} 条标题重复需人工处理` : '', r.skipped ? `跳过 ${r.skipped} 行` : ''].filter(Boolean).join('，')
-const imported = r => { reload(true); filter.value = r.imported ? 'draft' : 'all'; session.note(importNote(r), r.duplicates ? 'warn' : '') }
+const imported = r => { if (r.points_imported && !r.imported && !r.ai_filling) { ui.toast(importNote(r)); router.push({ name: 'points', params: { tid: tid.value } }); return } reload(true); filter.value = r.imported ? 'draft' : 'all'; session.note(importNote(r), r.duplicates ? 'warn' : '') }
 /* 后台生成中（导入的测试点交 AI 补齐 / 新通过的测试点增量生成）：轮询到任务回到已完成 */
 const generating = computed(() => ['running', 'queued'].includes(task.value?.status))
 let pollTimer = null

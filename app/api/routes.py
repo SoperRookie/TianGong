@@ -2357,7 +2357,8 @@ async def _generate_confirmed(request: Request, task_id: str, test_points: list[
     requirement = ctx.get("requirement", "")
     if ctx.get("manual"):   # 人工 / 导入的用例集没有需求文档：测试点来自导入的用例标题，生成与评审都按标题和常识来
         requirement = (f"{requirement}\n\n本用例集没有需求文档。测试点是导入的历史用例标题（脑图等只有标题、没有步骤的格式），"
-                       "请按测试点描述与模块名、依常识补全前置条件、操作步骤与预期结果；每个测试点只生成一条用例，标题沿用测试点原文；"
+                       "测试点的「依据」里带了脑图原文的，前置、步骤、预期以原文为准，原文没写到的再依常识补；没带原文的按测试点描述与模块名、"
+                       "依常识补全前置条件、操作步骤与预期结果。每个测试点只生成一条用例，标题沿用测试点原文；"
                        "拿不准的具体数值、文案不要编造，写成「按产品设定」。评审时不要因为没有需求原文而判不通过。")
     try:
         result = await run_generation(
@@ -2394,6 +2395,15 @@ async def _generate_confirmed(request: Request, task_id: str, test_points: list[
     except Exception:
         store.set_progress(task_id, status="completed" if merge_existing else "awaiting_confirmation", progress=None)
         raise
+
+    # 导入的测试点在原文件里标了优先级的：只对应这一个测试点的用例沿用它（模型另定的不算）
+    from app.tasks.points import iter_points as _iter_points
+
+    given = {p["tp_id"]: p["priority"] for _, p in _iter_points((record.analysis or {}).get("test_points") or [])
+             if p.get("tp_id") and p.get("priority")}
+    for case in result.cases if given else []:
+        if len(case.point_ids) == 1 and case.point_ids[0] in given:
+            case.priority = given[case.point_ids[0]]
 
     if merge_existing and (record.result or {}).get("cases"):
         from app.agents.service import GenerationResult
@@ -3051,7 +3061,10 @@ def _validate_import_rows(existing_titles: set[str], parsed: list[dict]) -> list
             errors.append("缺少用例标题")
         steps = [s for s in raw.get("steps") or [] if str(s.get("action", "")).strip()]
         as_point = not steps
-        if as_point:
+        organized = bool(raw.get("organized"))   # 「AI 整理成测试点」整理出来的：本来就是测试点，不提示「没有步骤」
+        if organized and raw.get("fallback"):
+            warnings.append("AI 没有整理到这个节点，按脑图原文补入，请核对")
+        elif as_point and not organized:
             warnings.append("没有操作步骤：作为测试点导入，由 AI 补齐步骤与预期")
         else:
             missing = [i for i, s in enumerate(steps, 1) if not str(s.get("expected", "")).strip()]
@@ -3074,7 +3087,8 @@ def _validate_import_rows(existing_titles: set[str], parsed: list[dict]) -> list
                 errors.append(f"字段不合法: {str(e).splitlines()[0][:80]}")
         rows.append({"row": row_no, "file": file_name, "case": case, "errors": errors, "warnings": warnings,
                      "label": f"{file_name} 第 {row_no} 行" if multi else f"第 {row_no} 行",
-                     "as_point": as_point, "dup": False, "dup_of": None,
+                     "as_point": as_point, "dup": False, "dup_of": None, "organized": organized,
+                     "detail": str(raw.get("detail") or ""), "priority_given": bool(str(raw.get("priority", "")).strip()),
                      "source_module": str(raw.get("module", "")).strip()})
 
     by_title: dict[str, list[int]] = {}
@@ -3096,7 +3110,8 @@ def _validate_import_rows(existing_titles: set[str], parsed: list[dict]) -> list
             target = "任务内已有用例" if primary is None else rows[primary]["label"]
             if r["as_point"]:   # 重复的测试点不自动补齐：留在待审核，人工确认要保留再生成
                 r["warnings"] = [w for w in r["warnings"] if not w.startswith("没有操作步骤")]
-                r["warnings"].append(f"没有操作步骤且与{target}标题重复：作为测试点导入，留在待审核、标为「需人工处理」，不自动补齐")
+                r["warnings"].append(f"与{target}标题重复：作为测试点导入，留在待审核、标为「需人工处理」，不自动生成用例" if r["organized"] else
+                                     f"没有操作步骤且与{target}标题重复：作为测试点导入，留在待审核、标为「需人工处理」，不自动补齐")
             else:
                 r["warnings"].append(f"与{target}标题重复：照常导入，导入后标为「需人工处理」")
     return rows
@@ -3196,45 +3211,139 @@ def _apply_module_map(request: Request, project: str | None, rows: list[dict], m
     return changed, created
 
 
+def _import_preview_data(request: Request, token: str, parsed: list[dict], names: list[str], project: str | None,
+                         can_create: bool, can_ai: bool) -> tuple[list[dict], dict]:
+    """解析结果 → 逐行校验 + 模块归属识别，返回（rows, 预览响应）。"""
+    cached = _IMPORT_CACHE[token]
+    rows = _validate_import_rows(cached.get("existing_titles") or set(), parsed)
+    groups, project_modules = _import_module_groups(request, project, rows)
+    return rows, {"token": token, "filename": "、".join(names), "files": names, "rows": rows,
+                  "module_groups": groups, "project_modules": project_modules, "can_create_modules": can_create,
+                  "total": len(rows), "errors": sum(1 for r in rows if r["errors"]),
+                  "warnings": sum(1 for r in rows if r["warnings"] and not r["errors"]),
+                  # 没步骤的行作为测试点导入、AI 补齐；标题重复的照常导入、标「需人工处理」
+                  "as_points": sum(1 for r in rows if r["as_point"] and not r["errors"]),
+                  "duplicates": sum(1 for r in rows if r["dup"] and not r["errors"]),
+                  "can_ai_fill": can_ai}
+
+
 async def _import_preview(request: Request, uploads: list[UploadFile], save_key: str,
-                          existing_titles: set[str], owner: dict, project: str | None) -> dict:
-    """导入第 1~4 步的公共部分：逐个解析上传文件、合并逐行校验、缓存预览（30 分钟）。owner 记预览归属（任务或项目）。"""
+                          existing_titles: set[str], owner: dict, project: str | None,
+                          mode: str = "cases", model: str | None = None) -> dict:
+    """导入第 1~4 步的公共部分：逐个解析上传文件、合并逐行校验、缓存预览（30 分钟）。owner 记预览归属（任务或项目）。
+
+    mode=cases：按固定层级 / 列头解析成用例（没步骤的行作为测试点）。
+    mode=points：XMind 不按固定层级解析，交模型整理成测试点（格式不统一的脑图用；其余格式照常解析）。整理要调模型、
+    脑图大时要几十秒到几分钟，所以在后台做：这里立即返回 {token, organizing: true}，页面轮询
+    GET /cases/import/preview/{token} 取进度与结果。
+    """
     import asyncio
 
     from app.knowledge.importers import CaseImportError, parse_cases_file
 
+    if mode not in ("cases", "points"):
+        raise HTTPException(status_code=400, detail=f"不支持的导入方式: {mode}")
+    organize = mode == "points" and any(_safe_filename(u.filename).lower().endswith(".xmind") for u in uploads)
+    if organize and not _has_perm(request, "case.ai"):
+        raise HTTPException(status_code=403, detail="「AI 整理成测试点」需要「用例 AI 操作」权限")
     save_dir = request.app.state.tasks.output_dir / "_imports" / save_key
     max_bytes = get_settings().max_upload_size_mb * 1024 * 1024
-    parsed: list[dict] = []
-    names: list[str] = []
+    parts: list[tuple[str, list[dict] | None, list[dict] | None]] = []   # (文件名, 解析出的行, 待整理的脑图)
     for upload in uploads:
         name = _safe_filename(upload.filename)
         saved = await _read_upload(upload, save_dir, max_bytes)
         try:
-            items = await asyncio.to_thread(parse_cases_file, saved)
+            if organize and name.lower().endswith(".xmind"):
+                from app.knowledge.xmind_points import load_xmind_tree
+
+                parts.append((name, None, await asyncio.to_thread(load_xmind_tree, saved)))
+            else:
+                parts.append((name, await asyncio.to_thread(parse_cases_file, saved), None))
         except (CaseImportError, UnsafeFileError, UnicodeDecodeError, ValueError) as e:
             raise HTTPException(status_code=400, detail=f"{name}：{e}" if len(uploads) > 1 else str(e))
         finally:
             saved.unlink(missing_ok=True)
-        names.append(name)
-        for i, raw in enumerate(items, 1):
-            parsed.append({**raw, "_file": name, "_row": i})
-    rows = _validate_import_rows(existing_titles, parsed)
-    groups, project_modules = _import_module_groups(request, project, rows)
+    names = [name for name, _, _ in parts]
     token = uuid.uuid4().hex[:16]
     now = datetime.now(timezone.utc)
     for k in [k for k, v in _IMPORT_CACHE.items() if (now - v["at"]).total_seconds() > 1800]:
         _IMPORT_CACHE.pop(k, None)
-    _IMPORT_CACHE[token] = {**owner, "rows": rows, "at": now, "by": _operator(request)}
-    return {"token": token, "filename": "、".join(names), "files": names, "rows": rows,
-            "module_groups": groups, "project_modules": project_modules,
-            "can_create_modules": bool(project) and _has_perm(request, "version.manage"),
-            "total": len(rows), "errors": sum(1 for r in rows if r["errors"]),
-            "warnings": sum(1 for r in rows if r["warnings"] and not r["errors"]),
-            # 没步骤的行作为测试点导入、AI 补齐；标题重复的照常导入、标「需人工处理」
-            "as_points": sum(1 for r in rows if r["as_point"] and not r["errors"]),
-            "duplicates": sum(1 for r in rows if r["dup"] and not r["errors"]),
-            "can_ai_fill": _has_perm(request, "case.ai")}
+    can_create = bool(project) and _has_perm(request, "version.manage")
+    can_ai = _has_perm(request, "case.ai")
+    cached = {**owner, "rows": None, "at": now, "by": _operator(request), "existing_titles": existing_titles}
+    _IMPORT_CACHE[token] = cached
+
+    def finish(organized: dict[str, dict]) -> dict:
+        parsed: list[dict] = []
+        for name, items, _ in parts:
+            if items is None:   # 整理出来的测试点：只有标题的行，原文带在 detail 上
+                items = [{"case_id": "", "module": p["module"], "title": p["point"], "priority": p["priority"], "precondition": "",
+                          "steps": [], "remark": "", "detail": p["detail"], "organized": True, "fallback": bool(p.get("fallback"))}
+                         for p in organized[name]["points"]]
+            parsed.extend({**raw, "_file": name, "_row": i} for i, raw in enumerate(items, 1))
+        rows, preview = _import_preview_data(request, token, parsed, names, project, can_create, can_ai)
+        if organized:
+            preview["organized"] = [{"file": name, **o["stats"], "skipped_nodes": o["skipped"][:50]} for name, o in organized.items()]
+        cached.update(rows=rows, preview=preview, organizing=False)
+        return preview
+
+    if not organize:
+        return finish({})
+
+    _ai_ctx(request, project=project, purpose="脑图整理成测试点")
+    cached.update(organizing=True, progress={"done": 0, "total": 0, "file": ""}, error=None)
+    llm = request.app.state.llm
+
+    async def _job() -> None:
+        from app.knowledge.xmind_points import organize_xmind
+
+        organized: dict[str, dict] = {}
+        try:
+            for name, _, roots in parts:
+                if roots is None:
+                    continue
+
+                def progress(done: int, total: int, round_no: int, name=name) -> None:
+                    cached["progress"] = {"done": done, "total": total, "file": name, "round": round_no}
+
+                organized[name] = await organize_xmind(llm, roots, model, on_progress=progress)
+            finish(organized)
+            logger.info("导入预览 {}：脑图整理完成，{} 个文件共 {} 条测试点", token, len(organized),
+                        sum(o["stats"]["points"] for o in organized.values()))
+        except Exception as e:   # 后台任务不能把异常丢掉：记到预览上，轮询时返回给页面
+            logger.exception("导入预览 {} 脑图整理失败", token)
+            cached.update(organizing=False, error=str(e)[:500] or type(e).__name__)
+
+    job = asyncio.create_task(_job())
+    _BG_JOBS.add(job)
+    job.add_done_callback(_BG_JOBS.discard)
+    return {"token": token, "organizing": True, "files": names, "filename": "、".join(names), "progress": cached["progress"]}
+
+
+def _import_cached(request: Request, token: str, **owner) -> dict:
+    """取确认导入用的预览：不存在 / 不属于这个任务或项目 → 404；脑图还在整理 → 409。"""
+    cached = _IMPORT_CACHE.get(token)
+    if not cached or any(cached.get(k) != v for k, v in owner.items()):
+        raise HTTPException(status_code=404, detail="预览已过期或不属于该" + ("任务" if "task_id" in owner else "项目") + "，请重新上传")
+    if cached.get("rows") is None:
+        raise HTTPException(status_code=409, detail="脑图还在整理中，请等预览出来后再确认" if cached.get("organizing")
+                            else f"脑图整理失败：{cached.get('error') or '未知原因'}，请重新上传")
+    return cached
+
+
+@router.get("/api/v1/cases/import/preview/{token}")
+async def import_preview_status(request: Request, token: str) -> dict:
+    """「AI 整理成测试点」的预览进度：整理中返回 {organizing: true, progress}；完成返回与普通预览相同的结果；失败 502。
+    只有发起预览的人能取。"""
+    cached = _IMPORT_CACHE.get(token)
+    if not cached or cached.get("by") != _operator(request):
+        raise HTTPException(status_code=404, detail="预览已过期，请重新上传")
+    if cached.get("organizing"):
+        return {"token": token, "organizing": True, "progress": cached.get("progress") or {}}
+    if cached.get("rows") is None:
+        _IMPORT_CACHE.pop(token, None)
+        raise HTTPException(status_code=502, detail=f"脑图整理失败：{cached.get('error') or '未知原因'}")
+    return cached["preview"]
 
 
 def _import_rows_to_add(rows: list[dict], only_valid: bool) -> tuple[list[dict], list[dict], int]:
@@ -3297,9 +3406,16 @@ def _import_apply(request: Request, record: TaskRecord, rows: list[dict], case_r
         auto = ai_fill and _has_perm(request, "case.ai")
         for r in point_rows:
             case = r["case"]
-            basis = "导入的用例只有标题、没有步骤：按标题补全前置条件、操作步骤与预期结果，一个测试点一条用例，标题沿用测试点原文"
-            basis += f"；优先级 {case['priority']}" + (f"；前置条件：{case['precondition'].strip()}" if case["precondition"].strip() else "")
-            [pt] = add_points(modules, [{"module": case["module"], "point": case["title"], "basis": basis}], source="import",
+            if r.get("detail"):   # 脑图里带了前置 / 步骤 / 预期：生成用例时以原文为准
+                basis = "脑图原文（生成用例时前置、步骤、预期以此为准，一个测试点一条用例）：\n" + r["detail"]
+            else:
+                basis = "导入的用例只有标题、没有步骤：按标题补全前置条件、操作步骤与预期结果，一个测试点一条用例，标题沿用测试点原文"
+            if r.get("priority_given", True):
+                basis += f"\n优先级 {case['priority']}" if r.get("detail") else f"；优先级 {case['priority']}"
+            if case["precondition"].strip():
+                basis += f"；前置条件：{case['precondition'].strip()}"
+            [pt] = add_points(modules, [{"module": case["module"], "point": case["title"], "basis": basis,
+                                         **({"priority": case["priority"]} if r.get("priority_given", True) else {})}], source="import",
                               seq_floor=tp_seq_of(analysis), skip_similar=False)
             _, point = find_point(modules, pt["tp_id"])
             same = next((tp for tp, text in existing_points if same_point_text(text, case["title"])), None)
@@ -3349,16 +3465,18 @@ def _import_summary(outcome: dict, skipped: int, remapped: int, created: int) ->
 async def import_cases_preview(
     request: Request, task_id: str,
     files: list[UploadFile] = File(default=[]), file: UploadFile | None = File(default=None),
+    mode: str = Form("cases"),
 ) -> dict:
     """Excel 导入第 1~4 步：上传 → 解析 → 预览 → 逐行校验（Excel / CSV / XMind）。
 
     支持一次选多个文件：逐个解析后合并预览，行号按文件内计，标题重复校验跨文件生效。
+    mode=points：格式不统一的 XMind 交模型整理成测试点（后台进行，见 _import_preview）。
     """
     record = _case_task(request, task_id)
     uploads = _upload_list(files, file, "要导入的文件")
     existing = {str(c.get("title", "")).strip() for c in record.result.get("cases", [])}
     return await _import_preview(request, uploads, task_id, existing, {"task_id": task_id},
-                                 (record.context or {}).get("project"))
+                                 (record.context or {}).get("project"), mode, (record.context or {}).get("model"))
 
 
 class ImportConfirmBody(BaseModel):
@@ -3375,9 +3493,7 @@ async def import_cases_confirm(request: Request, task_id: str, body: ImportConfi
     """Excel 导入第 5 步：确认导入。含错误行时须显式只导有效行；导入用例为草稿、来源 import、记首版。
     没步骤的行作为测试点导入并交 AI 补齐成用例（后台增量生成，任务暂为生成中）；标题重复的照常导入并标「需人工处理」。"""
     record = _case_task(request, task_id)
-    cached = _IMPORT_CACHE.get(body.token)
-    if not cached or cached["task_id"] != task_id:
-        raise HTTPException(status_code=404, detail="预览已过期或不属于该任务，请重新上传")
+    cached = _import_cached(request, body.token, task_id=task_id)
     _import_rows_to_add(cached["rows"], body.only_valid)  # 先把关，不过就不建模块
     remapped, created = _apply_module_map(request, (record.context or {}).get("project"), cached["rows"],
                                           body.module_map, body.create_modules, body.create_paths)
@@ -3395,11 +3511,12 @@ async def import_cases_confirm(request: Request, task_id: str, body: ImportConfi
 async def import_project_cases_preview(
     request: Request, name: str,
     files: list[UploadFile] = File(default=[]), file: UploadFile | None = File(default=None),
+    mode: str = Form("cases"),
 ) -> dict:
     """直接导入到项目（历史用例迁移）：不需要先建任务，上传即解析预览；确认时自动建一个用例集承接。"""
     _manual_task_guard(request, name, None)
     uploads = _upload_list(files, file, "要导入的文件")
-    return await _import_preview(request, uploads, f"project-{uuid.uuid4().hex[:8]}", set(), {"project": name}, name)
+    return await _import_preview(request, uploads, f"project-{uuid.uuid4().hex[:8]}", set(), {"project": name}, name, mode)
 
 
 class ProjectImportConfirmBody(ImportConfirmBody):
@@ -3411,9 +3528,7 @@ class ProjectImportConfirmBody(ImportConfirmBody):
 async def import_project_cases_confirm(request: Request, name: str, body: ProjectImportConfirmBody) -> dict:
     """直接导入到项目的确认步：先把关（预览有效、有可导入行、模板存在），再新建用例集并落库，失败不留空用例集。"""
     _manual_task_guard(request, name, body.template_id)
-    cached = _IMPORT_CACHE.get(body.token)
-    if not cached or cached.get("project") != name:
-        raise HTTPException(status_code=404, detail="预览已过期或不属于该项目，请重新上传")
+    cached = _import_cached(request, body.token, project=name)
     _import_rows_to_add(cached["rows"], body.only_valid)  # 先把关，不过就不建模块、不建用例集
     remapped, created = _apply_module_map(request, name, cached["rows"], body.module_map, body.create_modules, body.create_paths)
     case_rows, point_rows, skipped = _import_rows_to_add(cached["rows"], body.only_valid)
