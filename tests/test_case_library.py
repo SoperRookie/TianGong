@@ -194,17 +194,33 @@ async def test_文档模块归属项目模块(client):
     assert (await client.get(f"/api/v1/tasks/{task_id}")).json()["module_links"]["支付"] == {"module_id": pay, "path": "H5/支付", "match": "exact"}
     assert (await client.delete(f"/api/v1/projects/{project}/modules/{order}")).status_code == 200
     assert (await client.get(f"/api/v1/tasks/{task_id}")).json()["module_links"]["2 下单页"]["match"] == "none"
+    # 端没识别出来的用例（导入的常见）按归属模块所在的端算：左侧树上的计数算在 H5 下面，选了 H5 就得看得到
+    terms = (await client.get(f"/api/v1/tasks/{task_id}")).json()["case_terminals"]
+    by_id = {c["case_id"]: terms[c["uid"]] for c in (await client.get(f"/api/v1/tasks/{task_id}")).json()["result"]["cases"]}
+    assert by_id == {"TC-登录-001": "h5", "TC-支付-001": "h5", "TC-下单-001": "other"}
 
 
-def test_自动对应只在同一个端下面找():
-    from app.module_links import auto_link
+def test_测试点的端跟随模块归属():
+    from app.terminals import fill_link_terminals, module_terminals, terminal_of_module
 
-    nodes = [{"module_id": "a", "name": "活动入口", "path": "H5/活动入口", "terminal": "h5"},
-             {"module_id": "b", "name": "活动入口", "path": "PC/活动入口", "terminal": "pc"},
-             {"module_id": "c", "name": "优惠券列表", "path": "后台/优惠券列表", "terminal": "admin"}]
-    tree = {"nodes": nodes, "by_id": {n["module_id"]: n for n in nodes}, "terminals": {"h5", "pc", "admin"}, "sig": 1}
-    assert auto_link("PC 活动页-活动入口", "pc", tree) == ("b", "name")
-    assert auto_link("H5 活动页-活动入口", "h5", tree) == ("a", "name")
-    assert auto_link("1 优惠券列表页", "admin", tree) == ("c", "fuzzy")      # 章节序号不参与比对
-    assert auto_link("1 优惠券列表页", "h5", tree) == ("", "none")           # 别的端下面的不算
-    assert auto_link("1 优惠券列表页", "other", tree) == ("c", "fuzzy")      # 端没建在项目里：整棵树里找
+    def build(**extra):
+        analysis = {"test_points": [
+            {"module": "H5/后台配置", "points": [{"tp_id": "a", "terminal": "other"}, {"tp_id": "b", "terminal": "other", "terminal_from": "manual"},
+                                            {"tp_id": "c", "terminal": "merchant_admin"}, {"tp_id": "d", "source": "e2e", "terminal": "e2e"}]},
+            {"module": "没归属", "points": [{"tp_id": "e", "terminal": "other"}]},
+        ], **extra}
+        return analysis, {p["tp_id"]: p for e in analysis["test_points"] for p in e["points"]}
+
+    # 端是按模块名猜的任务（导入）：有归属的一律按归属模块所在的端；人工改过的、端到端场景、没归属的不动
+    analysis, pts = build()
+    assert fill_link_terminals(analysis, {"H5/后台配置": "h5"}) == 2
+    assert {k: p["terminal"] for k, p in pts.items()} == {"a": "h5", "b": "other", "c": "h5", "d": "e2e", "e": "other"}
+    assert fill_link_terminals(analysis, {"H5/后台配置": "h5"}) == 0                       # 幂等
+    assert module_terminals(analysis["test_points"], own=True)["H5/后台配置"] == "other"   # 自动对应时不拿跟来的端当依据
+    assert fill_link_terminals(analysis, {"H5/后台配置": "pc"}) == 2 and pts["a"]["terminal"] == "pc"   # 归属变了跟着变
+    assert fill_link_terminals(analysis, {}) == 2 and "terminal_from" not in pts["a"]       # 归属没了退回按模块名判定
+    assert pts["a"]["terminal"] == pts["c"]["terminal"] == terminal_of_module("H5/后台配置")
+    # 端来自整理稿章节的任务：只补没识别出来的
+    analysis, pts = build(terminal_rules={"sections": {"H5": "h5"}})
+    assert fill_link_terminals(analysis, {"H5/后台配置": "pc"}) == 1
+    assert {k: p["terminal"] for k, p in pts.items()} == {"a": "pc", "b": "other", "c": "merchant_admin", "d": "e2e", "e": "other"}

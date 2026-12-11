@@ -26,6 +26,10 @@ const modules = computed(() => [...new Set(qs.value.map(q => q.module).filter(Bo
 const log = computed(() => { const rows = []; qs.value.forEach((q, i) => (q.history || []).forEach(h => rows.push({ ...h, n: i + 1, question: q.question }))); return rows.sort((a, b) => (a.at || '').localeCompare(b.at || '')) })
 const base = computed(() => `/api/v1/requirements/${props.r.req_id}/questions`)
 function check(q, on) { const s = new Set(checked.value); on ? s.add(q.q_id) : s.delete(q.q_id); checked.value = s }
+// 全选：当前页签里还没确认、已经有推荐答案的（事项一多逐个勾太慢）
+const adoptable = computed(() => list.value.filter(q => q.status === 'open' && suggestedAnswer(q)))
+const allChecked = computed(() => adoptable.value.length > 0 && adoptable.value.every(q => checked.value.has(q.q_id)))
+function checkAll() { checked.value = allChecked.value ? new Set() : new Set(adoptable.value.map(q => q.q_id)) }
 async function run(fn, msg) { try { await fn(); if (msg) ui.toast(msg); emit('reload') } catch (e) { ui.error(e) } }
 const answer = (q, a) => run(() => api.post(`${base.value}/${q.q_id}`, { answer: a, reopen: false }), '已确认')
 const reopen = q => run(() => api.post(`${base.value}/${q.q_id}`, { answer: '', reopen: true }), '已重新打开')
@@ -77,6 +81,7 @@ async function add() {
   <div class="panel-head" style="margin-bottom:6px">
     <div><div class="panel-title">④ 待确认事项</div><div class="panel-hint">结论框预填 AI 推荐答案（原文 › 历史结论 › 行业惯例）；必须级未确认阻塞发起测试设计，建议级可带假设继续。同项目已确认结论相似度 ≥ 0.6 自动沿用。</div></div>
     <div class="row">
+      <button v-if="canEdit && adoptable.length > 1" type="button" class="btn small" title="勾选当前页签里全部已有推荐答案的未确认事项，再点「采纳并确认已选」一次确认" @click="checkAll">{{ allChecked ? '取消全选' : `全选有推荐答案的 ${adoptable.length}` }}</button>
       <button v-if="canEdit && checked.size" type="button" class="btn success small" @click="batch">采纳并确认已选 {{ checked.size }}</button>
       <button v-if="canAi && must.length + sugg.length" type="button" class="btn small primary" :disabled="assessing || starting || suggesting" @click="reassess" title="补充了规则（人工补充说明 / 改整理稿 / 确认了别的事项）之后点这里：按最新材料把全部未确认事项重新过一遍，材料里已有答案的一键确认"><span v-if="assessing || starting" class="spinner" /> {{ assessing ? '评估中' : '一键重新评估' }}</button>
       <button v-if="canAi && must.length + sugg.length" type="button" class="btn small" :disabled="suggesting || assessing" @click="suggest" title="给全部未确认事项按原文 › 历史结论 › 行业惯例各拟一个确定答案 + 依据 + 风险，预填到结论框"><span v-if="suggesting" class="spinner" /> 推荐答案</button>

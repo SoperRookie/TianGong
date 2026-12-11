@@ -154,7 +154,7 @@ def normalize_points(modules: list[dict]) -> list[dict]:
                     item["ref"] = ref
                 # 保留实体字段（已实体化的测试点二次归一化时不丢状态）
                 for key in ("tp_id", "status", "locked", "comment", "reject_count", "source", "warnings",
-                            "version", "basis", "combo_from", "ai_review", "terminal", "scenario", "merged_from", "priority", *REJECT_FIELDS):
+                            "version", "basis", "combo_from", "ai_review", "terminal", "terminal_from", "scenario", "merged_from", "priority", *REJECT_FIELDS):
                     if key in p:
                         item[key] = p[key]
                 points.append(item)
@@ -317,6 +317,7 @@ def apply_point_review(modules: list[dict], items: list[dict], terminals: list[s
                         and not any(point_terminal(q) == term for _, q in iter_point_dicts(modules)):
                     raise PointReviewError(f"测试点 {tp_id} 的端无效: {item['terminal']}")
                 point["terminal"] = term
+                point["terminal_from"] = "manual"   # 人工改过端：不再跟着模块归属变
             point["status"], point["locked"] = "pending", False
             clear_reject_fields(point)
             point["warnings"] = coarse_warnings(text)

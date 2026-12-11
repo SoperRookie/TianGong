@@ -38,7 +38,7 @@ const stats = computed(() => {
   }
 })
 const cols = [
-  { key: 'name', title: '计划' }, { key: 'project', title: '项目', w: '160px' }, { key: 'owner', title: '负责人', w: '90px' }, { key: 'cases', title: '用例', w: '80px' },
+  { key: 'name', title: '计划' }, { key: 'project', title: '项目', w: '160px' }, { key: 'owner', title: '负责人', w: '90px' }, { key: 'assignees', title: '执行人', w: '170px' }, { key: 'cases', title: '用例', w: '80px' },
   { key: 'progress', title: '最近一轮进度', w: '230px' }, { key: 'status', title: '状态', w: '80px' }, { key: 'dates', title: '周期', w: '190px' }, { key: 'ops', title: '', w: '48px' },
 ]
 const canCreate = computed(() => auth.isAdmin || (scope.project ? auth.can(scope.project, 'plan.manage') : scope.projects.some(p => auth.can(p.project, 'plan.manage'))))
@@ -93,6 +93,7 @@ function menu(p) {
       <template #cell-name="{ row }"><div style="font-weight:650">{{ row.name }}</div><div class="sub"><span class="mono">{{ shortId(row.plan_id) }}</span> · 创建 {{ row.created_by }}<template v-if="row.my_items"> · 我的 {{ row.my_items }} 条（待执行 {{ row.my_pending }}）</template></div></template>
       <template #cell-project="{ row }"><span class="tag">{{ row.project }}</span></template>
       <template #cell-owner="{ row }">{{ row.owner || '—' }}</template>
+      <template #cell-assignees="{ row }"><template v-if="(row.summary?.assignees || []).length"><span v-for="a in row.summary.assignees.slice(0, 3)" :key="a.username" class="tag" style="margin:0 4px 2px 0" :title="`${a.username}：${a.count} 条`">{{ a.username }} {{ a.count }}</span><span v-if="row.summary.assignees.length > 3" class="tiny muted" :title="row.summary.assignees.slice(3).map(a => `${a.username} ${a.count}`).join('、')">等 {{ row.summary.assignees.length }} 人</span><div v-if="row.summary.cases > row.summary.assigned" class="sub">未分配 {{ row.summary.cases - row.summary.assigned }}</div></template><span v-else class="muted">{{ row.summary?.cases ? '未分配' : '—' }}</span></template>
       <template #cell-cases="{ row }">{{ num(row.summary?.cases || 0) }}<div class="sub">已分配 {{ num(row.summary?.assigned || 0) }}</div></template>
       <template #cell-progress="{ row }">
         <template v-if="latest(row)">

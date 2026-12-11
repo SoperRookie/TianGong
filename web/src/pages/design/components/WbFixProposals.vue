@@ -16,6 +16,8 @@ function apply(rejectAll) {
 }
 const label = p => p.tp_id || p.case_id || '新增'
 const ACT = { split: '拆分', delete: '删除', add: '新增', modify: '修改' }
+// 修改提案里的字段名显示成中文
+const FIELD_TEXT = { title: '标题', module: '模块', priority: '优先级', precondition: '前置条件', steps: '步骤', keywords: '关键词', remark: '备注', hours: '预计工时', point_ids: '来源测试点' }
 </script>
 <template>
   <div class="fp">
@@ -35,7 +37,7 @@ const ACT = { split: '拆分', delete: '删除', add: '新增', modify: '修改'
           <template v-else>
             <div v-if="p.action === 'delete'" class="diff-del">建议删除该用例</div>
             <div v-else-if="p.action === 'add'" class="diff-add">新增：{{ (p.after || {}).title }}</div>
-            <template v-else><div v-for="(c, i) in (p.changes || [])" :key="i" class="fp-change"><b>{{ c.field }}</b>：<span class="diff-del pre-line">{{ c.before }}</span> → <span class="diff-add pre-line">{{ c.after }}</span></div></template>
+            <template v-else><div v-for="(c, i) in (p.changes || [])" :key="i" class="fp-change"><b>{{ FIELD_TEXT[c.field] || c.field }}</b>：<span class="diff-del pre-line">{{ c.before }}</span> → <span class="diff-add pre-line">{{ c.after }}</span></div></template>
           </template>
         </div>
       </label>
@@ -58,7 +60,7 @@ const ACT = { split: '拆分', delete: '删除', add: '新增', modify: '修改'
           <div v-else><span class="diff-del">{{ x.before }}</span><div class="diff-add">{{ x.after }}</div></div>
         </template>
         <template v-else>
-          <template v-if="x.action === 'modify'"><div v-for="(c, j) in (x.changes || [])" :key="j"><b>{{ c.field }}</b>：<span class="diff-del pre-line">{{ c.before }}</span> → <span class="diff-add pre-line">{{ c.after }}</span></div></template>
+          <template v-if="x.action === 'modify'"><div v-for="(c, j) in (x.changes || [])" :key="j"><b>{{ FIELD_TEXT[c.field] || c.field }}</b>：<span class="diff-del pre-line">{{ c.before }}</span> → <span class="diff-add pre-line">{{ c.after }}</span></div></template>
           <div v-else-if="x.action === 'delete'" class="diff-del">{{ x.case_id }} 已删除</div>
           <div v-else class="diff-add">新增 {{ x.case_id }}：{{ (x.after || {}).title }}</div>
         </template>

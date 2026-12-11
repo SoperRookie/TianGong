@@ -74,7 +74,7 @@ def task_module_names(record) -> dict[str, str]:
 
     points = (record.analysis or {}).get("test_points") or []
     out: dict[str, str] = {}
-    mod_terms = module_terminals(points)
+    mod_terms = module_terminals(points, own=True)   # 按归属补上的端不参与，免得自己依赖自己
     for entry in points:
         name = str(entry.get("module") or "").strip()
         if name:
@@ -82,7 +82,7 @@ def task_module_names(record) -> dict[str, str]:
     cases = (record.result or {}).get("cases") or []
     extra = [c for c in cases if str(c.get("module") or "").strip() not in out]
     if extra:
-        terms = case_terminals(record)
+        terms = case_terminals(record, own=True)
         votes: dict[str, dict[str, int]] = {}
         for c in extra:
             name = str(c.get("module") or "").strip()
@@ -105,6 +105,16 @@ def task_links(record, tree: dict) -> dict[str, dict]:
         else:
             mid, how = auto_link(name, terminal, tree)
         out[name] = {"module_id": mid, "path": tree["by_id"][mid]["path"] if mid else "", "match": how}
+    return out
+
+
+def link_terminals(links: dict[str, dict], tree: dict) -> dict[str, str]:
+    """{文档模块名: 归属的项目模块所在的端}；没归属、或归属的模块不在任何端下面的不在里面。"""
+    out: dict[str, str] = {}
+    for name, link in links.items():
+        term = (tree["by_id"].get(link.get("module_id") or "") or {}).get("terminal") or ""
+        if term:
+            out[name] = term
     return out
 
 

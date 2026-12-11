@@ -30,12 +30,22 @@ const canManage = computed(() => auth.can(project.value, 'plan.manage') && plan.
 const active = computed(() => !!run.value && !run.value.finished_at)
 const items = computed(() => plan.value?.items || [])
 const total = computed(() => items.value.length)
+// 顶部「执行人」按用例实际分配的人显示（原来显示的是开轮时指定的人或当前登录人，和分配结果对不上）
+const who = computed(() => { const m = {}; items.value.forEach(i => { if (i.assignee) m[i.assignee] = (m[i.assignee] || 0) + 1 }); return Object.entries(m).sort((a, b) => b[1] - a[1]) })
+const whoNone = computed(() => items.value.filter(i => !i.assignee).length)
+const whoText = computed(() => !who.value.length ? '未分配' : who.value.length === 1 && !whoNone.value ? who.value[0][0] : who.value.slice(0, 3).map(([u, n]) => `${u} ${n}`).join('、') + (who.value.length > 3 ? ` 等 ${who.value.length} 人` : '') + (whoNone.value ? `，未分配 ${whoNone.value}` : ''))
+const whoTitle = computed(() => [...who.value.map(([u, n]) => `${u}：${n} 条`), whoNone.value ? `未分配：${whoNone.value} 条（执行即认领）` : ''].filter(Boolean).join('\n'))
 const done = computed(() => Object.values(results.value).filter(r => EXEC_STATUSES.some(([k]) => k === r.status)).length)
 const counts = computed(() => { const c = { pass: 0, fail: 0, blocked: 0, skipped: 0 }; Object.values(results.value).forEach(r => { if (c[r.status] != null) c[r.status]++ }); return c })
 const passRate = computed(() => done.value ? (100 * counts.value.pass / done.value).toFixed(1) + '%' : '—')
 
 /* 筛选与分组 */
 const filter = ref(String(route.query.f || '')), mine = ref(route.query.mine !== '0'), kw = ref('')
+// 「只看分配给我 / 未分配的」默认勾着；但用例全分给了别人时（比如负责人分配完自己点进来）列表会是空的，
+// 看起来像没分配——地址里没明确带 mine 时，这种情况自动改成看全部
+let mineAuto = route.query.mine == null
+watch(() => plan.value?.items, its => { if (mineAuto && its?.length) { mineAuto = false; if (!its.some(i => !i.assignee || i.assignee === auth.me)) mine.value = false } }, { immediate: true })
+const othersCount = computed(() => items.value.filter(i => i.assignee && i.assignee !== auth.me).length)
 const segItems = computed(() => [['', '全部', total.value], ['todo', '待执行', total.value - done.value], ['pass', '通过', counts.value.pass], ['fail', '失败', counts.value.fail], ['blocked', '阻塞', counts.value.blocked], ['skipped', '跳过', counts.value.skipped]])
 const isMine = i => !i.assignee || i.assignee === auth.me
 const list = computed(() => items.value.filter(i => {
@@ -161,7 +171,7 @@ const rCls = s => ({ pass: 'pass', fail: 'fail', blocked: 'block', skipped: 'ski
   <template v-if="plan && run">
     <div class="review-head">
       <h1 style="margin:0;font-size:19px;font-weight:780">执行面板 <TgBadge :status="active ? 'running' : 'finished'" :text="active ? '进行中' : '已结束'" /></h1>
-      <div class="stats"><span>执行人 <b>{{ run.executor || auth.me }}</b></span><span>进度 <b>{{ done }} / {{ total }}</b></span><span>通过 <b class="ok">{{ counts.pass }}</b></span><span>失败 <b style="color:#db5361">{{ counts.fail }}</b></span><span>阻塞 <b>{{ counts.blocked }}</b></span><span>跳过 <b>{{ counts.skipped }}</b></span><span v-if="totalHours">预计工时 <b>{{ totalHours }}</b> h（未执行 {{ leftHours }} h）</span></div>
+      <div class="stats"><span :title="whoTitle">执行人 <b>{{ whoText }}</b></span><span>进度 <b>{{ done }} / {{ total }}</b></span><span>通过 <b class="ok">{{ counts.pass }}</b></span><span>失败 <b style="color:#db5361">{{ counts.fail }}</b></span><span>阻塞 <b>{{ counts.blocked }}</b></span><span>跳过 <b>{{ counts.skipped }}</b></span><span v-if="totalHours">预计工时 <b>{{ totalHours }}</b> h（未执行 {{ leftHours }} h）</span></div>
       <div class="right">
         <router-link class="btn" :to="{ name: 'plan-detail', params: { id, sub: 'attachments' }, query: { run: rid } }">整轮附件 ({{ attachments.length }})</router-link>
         <router-link class="btn" :class="{ disabled: !done }" :to="{ name: 'plan-detail', params: { id, sub: 'report' }, query: { run: rid } }">{{ run.report ? '查看报告' : '生成测试报告' }}</router-link>
@@ -186,7 +196,7 @@ const rCls = s => ({ pass: 'pass', fail: 'fail', blocked: 'block', skipped: 'ski
               <span v-else-if="!i.assignee" class="tiny muted">未分配</span>
             </div>
           </template>
-          <TgEmpty v-if="!list.length" title="没有符合筛选的用例" />
+          <TgEmpty v-if="!list.length" title="没有符合筛选的用例" :hint="mine && othersCount ? `这里只列分配给我和未分配的；另有 ${othersCount} 条分配给了其他人` : ''"><template v-if="mine && othersCount" #action><button type="button" class="btn small" @click="mine = false">看全部 {{ total }} 条</button></template></TgEmpty>
         </div>
       </div>
       <div class="panel panel-pad detail-pane">
@@ -233,7 +243,7 @@ const rCls = s => ({ pass: 'pass', fail: 'fail', blocked: 'block', skipped: 'ski
           <TgAttachPreview v-model="preview" :list="selAtts" :url="a => `/api/v1/plans/${id}/attachments/${a.att_id}`" />
           <div v-if="selResult?.history?.length" class="mt"><div class="tiny" style="font-weight:700;margin-bottom:4px">复测历史</div><div class="list"><div v-for="(h, i) in selResult.history" :key="i"><TgBadge :status="h.status" /> {{ h.by }} · {{ fmtTime(h.at) }}<span v-if="h.reason" class="tag" style="margin-left:4px">{{ h.reason }}</span><span v-if="h.note" class="muted"> · {{ h.note }}</span></div></div></div>
         </template>
-        <TgEmpty v-else title="没有用例" hint="调整左侧筛选，或回计划加入用例。" />
+        <TgEmpty v-else :title="mine && othersCount ? '没有分配给我的用例' : '没有用例'" :hint="mine && othersCount ? `计划里的 ${othersCount} 条用例分配给了其他人；取消左侧「只看分配给我 / 未分配的」可以查看，有分配权限的可以代为执行。` : '调整左侧筛选，或回计划加入用例。'" />
       </div>
     </div>
     <div class="statusbar">

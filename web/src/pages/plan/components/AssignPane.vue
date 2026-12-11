@@ -20,7 +20,7 @@ const results = computed(() => latest.value?.results || {})
 const rows = computed(() => props.plan.items.filter(i => (!filterModule.value || (i.module || '') === filterModule.value) && (filterAssignee.value === '__none' ? !i.assignee : !filterAssignee.value || i.assignee === filterAssignee.value)))
 const { page, size, total, rows: pageRows } = usePager(rows, { resetOn: [filterModule, filterAssignee] })
 const assigneesInPlan = computed(() => [...new Set(props.plan.items.map(i => i.assignee).filter(Boolean))].sort())
-const cols = [{ key: 'case_id', title: '编号', w: '180px' }, { key: 'title', title: '标题' }, { key: 'module', title: '模块', w: '160px' }, { key: 'priority', title: '优先级', w: '64px' }, { key: 'assignee', title: '当前执行人', w: '130px' }, { key: 'result', title: '本轮结果', w: '90px' }]
+const cols = [{ key: 'case_id', title: '编号', w: '180px' }, { key: 'title', title: '标题' }, { key: 'module', title: '模块', w: '160px' }, { key: 'priority', title: '优先级', w: '64px' }, { key: 'assignee', title: '当前执行人', w: '170px' }, { key: 'result', title: '本轮结果', w: '90px' }]
 const expectedOf = ids => Object.fromEntries(props.plan.items.filter(i => ids.includes(i.item_id)).map(i => [i.item_id, i.assignee || null]))
 async function doAssign(body, label) {
   busy.value = true

@@ -16,6 +16,12 @@ const runs = computed(() => [...(props.plan.runs || [])].reverse())
 const active = computed(() => props.plan.runs.find(r => !r.finished_at) || null)
 const total = computed(() => props.plan.items.length)
 const unassigned = computed(() => props.plan.items.filter(i => !i.assignee).length)
+// 轮次上的「执行人」：按用例实际分配的人为准（开轮时指定的人只是把没分配的用例分给他）；一条都没分配才说未分配
+const whoText = r => {
+  const list = props.plan.summary?.assignees || []
+  if (!list.length) return r.executor || '未分配（执行时认领）'
+  return list.map(a => `${a.username} ${a.count} 条`).join('、') + (unassigned.value ? `，未分配 ${unassigned.value} 条` : '')
+}
 /* 开始新一轮 */
 const open = ref(false), busy = ref(false), assignees = ref([])
 const form = ref({ name: '', executor: '', reassign_all: false })
@@ -25,6 +31,8 @@ async function openNew() {
   form.value = { name: `第 ${props.plan.runs.length + 1} 轮`, executor: auth.me, reassign_all: false }
   open.value = true
   if (!assignees.value.length) { try { assignees.value = (await api.get(`${base.value}/assignees`)).assignees || [] } catch { /* 无权限时只给本人 */ } }
+  // 用例已经全部分配好时默认不再指定本轮执行人（按现有分配执行）；当前登录人不在可选人里时也不预选
+  if (!unassigned.value || !executorOptions.value.some(a => a.username === form.value.executor)) form.value.executor = ''
 }
 const executorOptions = computed(() => {
   const list = assignees.value.length ? assignees.value : [{ username: auth.me, name: auth.displayName, role_label: '' }]
@@ -61,7 +69,7 @@ const attCount = r => (r.attachments || []).length
     <div class="panel-head">
       <div>
         <div class="panel-title">{{ r.name }} <TgBadge :status="r.finished_at ? 'finished' : 'running'" :text="r.finished_at ? '已结束' : '进行中'" /><span class="tiny muted" style="margin-left:6px">第 {{ runs.length - idx }} 轮 · {{ r.run_id }}</span></div>
-        <div class="panel-hint">发起 {{ r.by }} · 执行人 {{ r.executor || '多人（按用例分配）' }} · {{ fmtTime(r.started_at) }}<template v-if="r.finished_at"> → {{ fmtTime(r.finished_at) }}</template></div>
+        <div class="panel-hint">发起 {{ r.by }} · 执行人 {{ whoText(r) }} · {{ fmtTime(r.started_at) }}<template v-if="r.finished_at"> → {{ fmtTime(r.finished_at) }}</template></div>
       </div>
       <div class="row">
         <button type="button" class="btn small" @click="emit('go', 'attachments', r.run_id)">附件 ({{ attCount(r) }})</button>
