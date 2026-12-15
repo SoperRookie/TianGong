@@ -40,19 +40,14 @@ const { data, loading, error, reload } = useLoad(fetchTasks, { deps: [() => scop
 const tasks = computed(() => data.value?.tasks || [])
 
 // ---- 补充数据：当前项目的用例行（待审 / 驳回 / 模块）+ 工作台待办（测试点待审 / 被驳回）----
-const projCases = ref(null)
-async function loadProjectCases() {
-  projCases.value = null
-  if (!scope.project) return
-  try { projCases.value = (await api.get('/api/v1/projects/cases', { project: scope.project })).cases || [] } catch { projCases.value = [] }
-}
-watch(() => scope.project, loadProjectCases, { immediate: true })
+/* 每个任务的用例审核情况：任务列表接口自带 case_count / case_approved / case_rejected（其余算待审，含草稿）。
+   原来为这几个数字拉项目的全部用例（含步骤），用例多的项目一次几十 MB。 */
 const caseInfo = computed(() => {
   const m = {}
-  for (const c of projCases.value || []) {
-    const x = m[c.task_id] || (m[c.task_id] = { pending: 0, rejected: 0, approved: 0, modules: new Set() })
-    x[c.review === 'approved' || c.review === 'rejected' ? c.review : 'pending']++
-    if (c.module) x.modules.add(c.module)
+  for (const t of tasks.value) {
+    if (!t.case_count) continue
+    const approved = t.case_approved || 0, rejected = t.case_rejected || 0
+    m[t.task_id] = { approved, rejected, pending: Math.max(0, t.case_count - approved - rejected) }
   }
   return m
 })
@@ -129,7 +124,7 @@ const stats = computed(() => ({
   running: alive.value.filter(t => ['queued', 'running'].includes(t.status)).length,
   awaiting: alive.value.filter(t => t.status === 'awaiting_confirmation').length,
   points: alive.value.reduce((s, t) => s + (t.point_count || 0), 0), cases: alive.value.reduce((s, t) => s + (t.case_count || 0), 0),
-  approved: Object.values(caseInfo.value).reduce((s, x) => s + x.approved, 0),
+  approved: alive.value.reduce((s, t) => s + (t.case_approved || 0), 0),
   review: alive.value.filter(t => { const w = wbInfo.value[t.task_id] || {}, c = caseInfo.value[t.task_id] || {}; return w.pointPending || w.casePending || c.pending }).length,
   fix: alive.value.filter(t => { const w = wbInfo.value[t.task_id] || {}, c = caseInfo.value[t.task_id] || {}; return w.fix || c.rejected }).length,
 }))
@@ -138,7 +133,7 @@ const stats = computed(() => ({
 const DELETE_NOTE = '任务及其测试点 / 用例将从列表与详情隐藏，不再计入用例库与统计；版本历史与审计留档保留，可在「已删除」筛选里恢复。测试计划里的用例快照不受影响。'
 const deletable = t => canDelete.value && !t.deleted_at && !['queued', 'running'].includes(t.status)
 function open(t) { if (!t.deleted_at) router.push({ name: 'design-detail', params: { id: t.task_id } }) }
-async function afterWrite() { await reload(true); badge.refresh(true); if (scope.project) loadProjectCases() }
+async function afterWrite() { await reload(true); badge.refresh(true) }
 async function remove(t) {
   if (!await ui.confirm('删除任务？', `「${taskTitle(t)}」${DELETE_NOTE}`, { ok: '删除', danger: true })) return
   try { await api.del(`/api/v1/tasks/${t.task_id}`); selected.value.delete(t.task_id); ui.toast('任务已删除，可在「已删除」里恢复', { undo: () => restore(t, true) }); afterWrite() } catch (e) { ui.error(e) }

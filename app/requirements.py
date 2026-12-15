@@ -74,7 +74,7 @@ class RequirementStore:
                 self._persist(item)
 
     def _persist(self, item: dict) -> None:
-        self._doc.put(item["req_id"], item)
+        self._doc.put_async(item["req_id"], item)
 
     # ---- 查询 ----
 
@@ -956,7 +956,7 @@ class RequirementStore:
         gone = [k for k, r in self._items.items() if r["project"] == project and r.get("deleted_at")]
         for k in gone:
             self._items.pop(k)
-            self._doc.remove(k)
+            self._doc.remove_async(k)
             shutil.rmtree(get_settings().outputs_dir / "requirements" / k, ignore_errors=True)
         return len(gone)
 

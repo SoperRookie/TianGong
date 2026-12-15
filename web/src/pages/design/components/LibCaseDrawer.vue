@@ -25,9 +25,11 @@ watch(() => [props.row?.uid, props.modelValue], () => { edit.value = null })
 async function openEdit() {
   const r = props.row
   try {
-    const t = await api.get(`/api/v1/tasks/${r.task_id}`)
-    const full = (t.result?.cases || []).find(c => c.uid === r.uid)
-    if (!full) return ui.toast('这条用例在所属任务里已经不存在（可能已被删除），请刷新列表', 'warn')
+    let full
+    try { full = (await api.get(`/api/v1/tasks/${r.task_id}/cases/${r.uid}`)).case } catch (e) {
+      if (e.status === 404) return ui.toast('这条用例在所属任务里已经不存在（可能已被删除），请刷新列表', 'warn')
+      throw e
+    }
     copyDlg.value.open = false
     edit.value = { full, reason: '', busy: false, form: { title: full.title || '', module: full.module || '', priority: full.priority || 'P2', precondition: full.precondition || '', keywords: full.keywords || '', remark: full.remark || '',
       steps: (full.steps || []).map(s => ({ action: s.action || '', expected: s.expected || '' })) } }

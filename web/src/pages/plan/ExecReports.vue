@@ -16,7 +16,7 @@ const only = ref(''), kw = ref('')
 const { data, loading, error, reload } = useLoad(async () => {
   const list = (await api.get('/api/v1/plans', { ...scope.query, page: 0 })).plans || []
   const withRuns = list.filter(p => (p.summary?.runs || 0) > 0).slice(0, 60)
-  const details = await Promise.all(withRuns.map(p => api.get(`/api/v1/plans/${p.plan_id}`).catch(() => null)))
+  const details = await Promise.all(withRuns.map(p => api.get(`/api/v1/plans/${p.plan_id}`, { slim: 1 }).catch(() => null)))
   const runs = []
   details.forEach(d => { if (d) d.runs.forEach((r, i) => runs.push({ key: `${d.plan_id}:${r.run_id}`, plan: d, run: r, round: i + 1 })) })
   runs.sort((a, b) => (a.run.finished_at ? 1 : 0) - (b.run.finished_at ? 1 : 0) || String(b.run.started_at).localeCompare(String(a.run.started_at)))

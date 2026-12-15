@@ -31,6 +31,11 @@ async function save() {
   if (!f.project) return ui.toast('请选择项目', 'warn')
   saving.value = true
   try {
+    // 同一项目下已有同名计划：提示一下，确认后照样建（不拦）
+    if (!isEdit.value) {
+      const same = ((await api.get('/api/v1/plans', { project: f.project, keyword: f.name.trim() })).plans || []).filter(p => p.project === f.project && p.name === f.name.trim())
+      if (same.length && !await ui.confirm('已有同名的测试计划', `「${f.project}」下已经有 ${same.length} 个叫「${f.name.trim()}」的计划（${same.map(p => `${p.owner || p.created_by || '—'} 建于 ${(p.created_at || '').slice(0, 10)}`).slice(0, 3).join('；')}）。确定再建一个同名的吗？`, { ok: '仍然创建' })) return
+    }
     let plan
     if (isEdit.value) plan = await api.put(`/api/v1/plans/${props.plan.plan_id}`, { name: f.name.trim(), owner: f.owner.trim(), start_date: f.start_date, end_date: f.end_date, status: f.status })
     else plan = await api.post('/api/v1/plans', { name: f.name.trim(), project: f.project, owner: f.owner.trim(), start_date: f.start_date, end_date: f.end_date })

@@ -1,4 +1,5 @@
 <script setup>
+import { usePlanItems } from './planItems'
 /* 用例清单：计划内快照（标题 / 模块 / 优先级 / 版本 / 执行人 / 最近结果），按模块 / 执行人 / 结果筛选；查看快照、移出（有执行记录不可移出） */
 import { ref, computed } from 'vue'
 import { useRouter } from 'vue-router'
@@ -30,6 +31,8 @@ const cnt = s => props.plan.items.filter(i => s === 'todo' ? !results.value[i.it
 const segItems = computed(() => [['', '全部', props.plan.items.length], ['mine', '分配给我', cnt('mine')], ['todo', '本轮未执行', cnt('todo')], ['pass', '通过', cnt('pass')], ['fail', '失败', cnt('fail')], ['blocked', '阻塞', cnt('blocked')], ['skipped', '跳过', cnt('skipped')]])
 const cols = [{ key: 'case_id', title: '编号 / 版本', w: '190px' }, { key: 'title', title: '标题' }, { key: 'module', title: '模块', w: '170px' }, { key: 'priority', title: '优先级', w: '64px' }, { key: 'assignee', title: '执行人', w: '120px' }, { key: 'result', title: '最近结果', w: '160px' }, { key: 'ops', title: '操作', w: '132px' }]
 const viewing = ref(null)
+// 计划是精简取的（快照不带步骤）：点开某条时再取完整的一条
+const { fullOf } = usePlanItems(() => props.plan.plan_id)
 const newer = computed(() => props.plan.items.filter(i => i.drift?.state === 'newer'))
 async function sync(ids) {
   const n = ids ? ids.length : newer.value.length
@@ -78,7 +81,7 @@ const assignTitle = i => (i.assign_log || []).map(l => `${l.prev || '—'} → $
   <TgDrawer :model-value="!!viewing" :title="viewing?.title || ''" :sub="viewing ? `${viewing.case_id} · 快照 v${viewing.version_no} · ${viewing.module}` : ''" @update:modelValue="v => { if (!v) viewing = null }">
     <template v-if="viewing">
       <div class="row" style="margin-bottom:10px"><TgPrio :p="viewing.priority" /><span class="tag">{{ viewing.module || '无模块' }}</span><span class="tiny muted">执行人 {{ viewing.assignee || '未分配' }}</span></div>
-      <CaseSteps :snapshot="viewing.snapshot" :result="results[viewing.item_id] || null" :failed-step="results[viewing.item_id]?.triage?.failed_step || 0" />
+      <CaseSteps :snapshot="fullOf(viewing)?.snapshot || viewing.snapshot" :result="results[viewing.item_id] || null" :failed-step="results[viewing.item_id]?.triage?.failed_step || 0" />
       <template v-if="results[viewing.item_id]">
         <h4>本轮结果</h4>
         <div class="small"><TgBadge :status="results[viewing.item_id].status" /> {{ results[viewing.item_id].by }} · {{ fmtTime(results[viewing.item_id].at) }}<template v-if="results[viewing.item_id].reason"> · <span class="tag">{{ results[viewing.item_id].reason }}</span></template><div v-if="results[viewing.item_id].note" class="muted">{{ results[viewing.item_id].note }}</div></div>

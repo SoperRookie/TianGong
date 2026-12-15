@@ -182,6 +182,7 @@ class DocStore:
 
     def __init__(self, name: str):
         self._name = name
+        self.rev = 0   # 每次写入加一：按「数据没变就不重算」做缓存的地方拿它当版本号（进程内，重启归零）
 
     def load_all(self) -> dict[str, dict]:
         with get_engine().begin() as conn:
@@ -191,16 +192,35 @@ class DocStore:
         return {k: json.loads(p) for k, p in rows}
 
     def put(self, key: str, doc: dict) -> None:
-        payload = json.dumps(doc, ensure_ascii=False)
+        self.rev += 1
+        self._write(key, json.dumps(doc, ensure_ascii=False))
+
+    def _write(self, key: str, payload: str) -> None:
         with get_engine().begin() as conn:
             conn.execute(delete(kv_docs).where(kv_docs.c.store == self._name, kv_docs.c.k == key))
             conn.execute(insert(kv_docs).values(store=self._name, k=key, payload=payload))
 
     def remove(self, key: str) -> None:
+        self.rev += 1
+        self._delete(key)
+
+    def _delete(self, key: str) -> None:
         with get_engine().begin() as conn:
             conn.execute(delete(kv_docs).where(kv_docs.c.store == self._name, kv_docs.c.k == key))
 
+    def put_async(self, key: str, doc: dict) -> None:
+        """写库放到后台单线程（与任务保存共用一个先进先出队列，顺序不乱）：大文档（带用例快照的测试计划、带附件文本的需求）
+        整份重写要几十到几百毫秒，原来在事件循环里同步写，单进程下期间所有人的请求都在等。
+        调用时就序列化成文本：之后调用方再改这份 dict 不影响已排队的这次写入。读一律走内存，不受影响。"""
+        self.rev += 1
+        persist_async(self._write, key, json.dumps(doc, ensure_ascii=False))
+
+    def remove_async(self, key: str) -> None:
+        self.rev += 1
+        persist_async(self._delete, key)
+
     def replace_all(self, docs: dict[str, dict]) -> None:
+        self.rev += 1
         with get_engine().begin() as conn:
             conn.execute(delete(kv_docs).where(kv_docs.c.store == self._name))
             if docs:

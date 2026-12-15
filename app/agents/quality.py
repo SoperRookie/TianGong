@@ -1807,10 +1807,13 @@ def _terminal_options_text(extra: list[str] | None = None) -> str:
                      for t in terminal_options(extra or (), with_e2e=False))
 
 
-async def run_terminal_classify(llm: LLMClient, modules: list[dict], model: str | None) -> dict:
+async def run_terminal_classify(llm: LLMClient, modules: list[dict], model: str | None,
+                                project_terminals: list[dict] | None = None) -> dict:
     """从整理稿里识别这份需求有哪些端，并把顶层章节归进去：送章节键、页面名、区块名与每章前几条条目，模型按角色 / 入口 / 设备判。
     章节只认输入里的章节键；端可以是端清单里的 key / 名称，也可以是模型按文档叫法新建的端（名称即 key，见 terminals.resolve_key），
     新建的端最多 MAX_CUSTOM_TERMINALS 个，超出的章节不记（落到关键词兜底）。
+    project_terminals：项目里已经设好的端 [{key, label, description}]（项目设置里新建的、由模块改成的）。给了就只把这些端作为「已有的端」
+    交给模型优先归入——系统内置的端清单里项目没用到的不再列出（项目删掉的默认端不会又被认回来）；文档里确实有项目清单之外的端时模型仍可按文档叫法新建。
     返回 {"terminals": {章节键: 端}, "reasons": {章节键: 依据}, "notes": {文档自有的端: 一句话说明}, "model_name"}。没有顶层章节直接返回空。"""
     from app.agents.extraction import extraction_outline
     from app.terminals import E2E, MAX_CUSTOM_TERMINALS, is_custom, resolve_key, top_sections
@@ -1833,7 +1836,18 @@ async def run_terminal_classify(llm: LLMClient, modules: list[dict], model: str 
                     if len(samples) < TERMINAL_CLASSIFY_SAMPLE and it.get("text"):
                         samples.append(str(it["text"])[:80])
         view.append({"key": top["key"], "pages": [p["title"] for p in top["pages"]], "blocks": blocks[:12], "samples": samples})
-    user = (f"已有的端（文档里的端就是其中某一个时用它的 key；都不是就按文档里的叫法新建）：\n{_terminal_options_text()}\n\n"
+    own = [t for t in project_terminals or [] if t.get("key")]
+    if own:
+        from app.terminals import COMMON, OTHER, label_of
+
+        lines = [(f"- {t['key']}：{t.get('label') or t['key']}" if (t.get("label") or t["key"]) != t["key"] else f"- {t['key']}")
+                 + (f"（{str(t['description'])[:60]}）" if t.get("description") else "") for t in own]
+        lines += [f"- {k}：{label_of(k)}" for k in (COMMON, OTHER)]
+        options = ("本项目已经设好的端（章节属于其中某一个端时必须用它的 key，名称不完全一样但指的是同一个系统面也用它；"
+                   "只有文档里确实是这些之外的另一个端才按文档叫法新建）：\n" + "\n".join(lines))
+    else:
+        options = f"已有的端（文档里的端就是其中某一个时用它的 key；都不是就按文档里的叫法新建）：\n{_terminal_options_text()}"
+    user = (f"{options}\n\n"
             f"整理稿的顶层章节（共 {len(view)} 个；key 原样写回）：\n{wrap_data('章节', _dump(view))}") + profile_block()
     data, result = await _chat_json(llm, [{"role": "system", "content": prompt_text("terminal_classify")},
                                           {"role": "user", "content": user}], model, reasoning_effort="low")
