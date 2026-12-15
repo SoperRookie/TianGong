@@ -678,12 +678,21 @@ async def test_测试报告_程序统计入参_结论按数据校正_编号只�
     assert md.status_code == 200 and md.text.startswith("# 测试报告") and "filename*=UTF-8''" in md.headers["content-disposition"]
     # 结束轮次后重新生成：失败分类改成用例问题 → P0 不算缺陷；还有阻塞 / 未执行 → 「可发布」校正为「有条件发布」；模型没给 markdown 用字段拼
     await client.post(f"/api/v1/plans/{pid}/runs/{rid}/results", json={"items": [{"item_id": items["TC-下单-001"], "status": "fail", "note": "预期写错", "reason": "用例预期有误"}]})
+    # 跳过时填的原因送进报告输入（范围里的 skipped），报告才不会写「跳过原因未提供」
+    rest = next(v for k, v in items.items() if k not in ("TC-登录-001", "TC-下单-001", "TC-下单-002"))
+    await client.post(f"/api/v1/plans/{pid}/runs/{rid}/results", json={"items": [{"item_id": rest, "status": "skipped", "note": "本期不涉及第三方登录"}]})
+    # 还原为待执行：结果撤掉、计数回退；再打结果时原来那次进复测历史；多条一起跳过走同一个接口
+    r = (await client.post(f"/api/v1/plans/{pid}/runs/{rid}/results", json={"items": [{"item_id": rest, "status": "todo"}]})).json()
+    assert rest not in r["results"] and r["summary"]["skipped"] == 0
+    r = (await client.post(f"/api/v1/plans/{pid}/runs/{rid}/results", json={"items": [{"item_id": rest, "status": "skipped", "note": "本期不涉及第三方登录"}]})).json()
+    assert [h["status"] for h in r["results"][rest]["history"]] == ["skipped"] and r["results"][rest]["history"][0]["cleared_by"]
     await client.post(f"/api/v1/plans/{pid}/runs/{rid}/finish")
     app.state.llm = StubLLM([json.dumps({"conclusion": "可发布", "summary": "s", "risks": ["阻塞 1 条"], "open_items": [], "suggestions": []}, ensure_ascii=False)])
     d = (await client.post(f"/api/v1/plans/{pid}/runs/{rid}/report", json={})).json()
     assert d["conclusion"] == "有条件发布" and d["interim"] is False and d["risks"] == [{"text": "阻塞 1 条", "impact": ""}]
     assert d["markdown"].startswith("# 测试报告：回归计划") and "## 执行数据" in d["markdown"] and "- 阻塞 1 条" in d["markdown"]
     assert "本轮已结束" in app.state.llm.calls[0]["messages"][-1]["content"]
+    assert "本期不涉及第三方登录" in app.state.llm.calls[0]["messages"][-1]["content"]
     # 结论枚举外按有条件发布；模型 markdown 自带表格就不补；模型故障 502
     app.state.llm = StubLLM([json.dumps({"conclusion": "大概行", "markdown": "# x\n\n|a|\n|---|\n|1|"})])
     d = (await client.post(f"/api/v1/plans/{pid}/runs/{rid}/report", json={})).json()

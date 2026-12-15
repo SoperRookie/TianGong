@@ -5847,7 +5847,7 @@ def _plan_run(plan: dict, run_id: str) -> dict:
 
 class PlanExecItem(BaseModel):
     item_id: str
-    status: str  # pass / fail / blocked / skipped
+    status: str  # pass / fail / blocked / skipped；todo = 撤掉结果、还原为待执行
     note: str = ""
     reason: str = ""  # 失败分类（status=fail 必选）：用例问题类失败进入提示词优化学习语料
 
@@ -5877,7 +5877,8 @@ async def record_plan_results(
     # 回滚用的备份只留这次要动的条目（原来每打一条结果都把整个计划的全部用例快照深拷贝一遍）
     touched = {e.item_id for e in body.items}
     rollback = copy.deepcopy(({k: by_id[k] for k in touched if k in by_id},
-                              {k: run["results"][k] for k in touched if k in run["results"]}))
+                              {k: run["results"][k] for k in touched if k in run["results"]},
+                              run.get("cleared")))
     try:
       for entry in body.items:
           item = by_id.get(entry.item_id)
@@ -5891,16 +5892,25 @@ async def record_plan_results(
                       detail=f"{item['case_id']} 已分配给 {assignee}，只能由本人执行（负责人可代执行）",
                   )
               proxied[entry.item_id] = assignee
-          elif not assignee:
+          elif not assignee and entry.status != "todo":
               # 未分配的用例：执行即认领，分配留痕记为执行人自己
               item.setdefault("assign_log", []).append(
                   {"prev": None, "assignee": operator, "by": operator, "at": now, "note": "执行时认领"}
               )
               item["assignee"] = operator
+          if entry.status == "todo":
+              # 还原为待执行（点错了、跳过后又要测）：结果撤掉，原来那次记进 cleared，下次再打结果时接到复测历史里
+              prev = run["results"].pop(entry.item_id, None)
+              if prev:
+                  run.setdefault("cleared", {})[entry.item_id] = prev.get("history", []) + [
+                      {**{k: prev.get(k, "") for k in ("status", "note", "reason", "by", "at", "on_behalf_of")},
+                       "cleared_by": operator, "cleared_at": now}
+                  ]
+              continue
           if entry.status not in PLAN_EXEC_STATUSES:
               raise HTTPException(
                   status_code=400,
-                  detail=f"未知执行状态: {entry.status}（可用 {'/'.join(PLAN_EXEC_STATUSES)}）",
+                  detail=f"未知执行状态: {entry.status}（可用 {'/'.join(PLAN_EXEC_STATUSES)}，todo 还原为待执行）",
               )
           if entry.status in ("fail", "blocked") and not entry.note.strip():
               raise HTTPException(
@@ -5921,12 +5931,16 @@ async def record_plan_results(
               "on_behalf_of": proxied.get(entry.item_id),  # 代执行：记录被代的执行人
               "history": (prev.get("history", []) + [
                   {k: prev.get(k, "") for k in ("status", "note", "reason", "by", "at", "on_behalf_of")}
-              ]) if prev else [],
+              ]) if prev else run.get("cleared", {}).pop(entry.item_id, []),
           }
     except HTTPException:
         for k, snap in rollback[0].items():
             by_id[k].clear()
             by_id[k].update(snap)
+        if rollback[2] is None:
+            run.pop("cleared", None)
+        else:
+            run["cleared"] = rollback[2]
         for k in touched:
             if k in rollback[1]:
                 run["results"][k] = rollback[1][k]
@@ -6143,6 +6157,12 @@ def _report_inputs(app, plan: dict, run: dict) -> tuple[dict, dict, list[dict], 
              "round": next((i for i, r in enumerate(plan["runs"], 1) if r["run_id"] == run["run_id"]), len(plan["runs"])),
              "started_at": run.get("started_at"), "finished": bool(run.get("finished_at")),
              "requirements": requirements, "sources": list(dict.fromkeys(sources))[:10], "modules": [m for m in sorted(by_mod) if m]}
+    # 跳过的用例与跳过原因（执行时填的说明）：报告写风险时引用原因，没填的才写「未提供」
+    skips = [{"ref": it.get("case_id", ""), "title": it.get("title", ""), "module": it.get("module", ""), "priority": it.get("priority", ""),
+              "note": (results.get(it["item_id"]) or {}).get("note", "")}
+             for it in plan["items"] if (results.get(it["item_id"]) or {}).get("status") == "skipped"]
+    if skips:
+        scope["skipped"] = skips[:80]
     return scope, stats, failures, questions
 
 
@@ -6582,7 +6602,7 @@ async def _run_extraction(app, req_id: str, model: str | None, by: str | None, a
         from app.agents.quality import run_terminal_classify
 
         try:
-            tc = await run_terminal_classify(app.state.llm, data["modules"], model)
+            tc = await run_terminal_classify(app.state.llm, data["modules"], model, _project_terminal_options(app, item.get("project")))
             data["terminals"] = tc["terminals"]
             data["terminal_reasons"] = tc["reasons"]
             data["terminal_notes"] = tc.get("notes") or {}
@@ -7316,7 +7336,7 @@ async def detect_requirement_extraction_terminals(request: Request, req_id: str,
     _ai_ctx(request, project=item["project"], requirement_id=req_id)
     model = (body.model if body else None) or get_settings().requirement_extract_model or None
     try:
-        tc = await run_terminal_classify(request.app.state.llm, ex["modules"], model)
+        tc = await run_terminal_classify(request.app.state.llm, ex["modules"], model, _project_terminal_options(request.app, item.get("project")))
     except UnknownModelError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except (MissingAPIKeyError, LLMOutputError, AllModelsFailedError, ValueError) as e:
@@ -8833,6 +8853,14 @@ async def import_project_modules(request: Request, name: str, body: ModuleImport
     request.state.audit_detail = f"新建 {len(created)} 个（端 {sum(1 for c in created if c['kind'] == 'terminal')}），已存在跳过 {skipped} 行，失败 {len(errors)} 行" + (f"，复制自 {body.from_project}" if body.from_project.strip() else "")
     return {"created": created, "created_count": len(created), "skipped": skipped, "errors": errors, "dry_run": body.dry_run,
             "tree": mstore.tree(name)}
+
+
+def _project_terminal_options(app, project: str | None) -> list[dict]:
+    """项目里设好的端，给「从整理稿识别端」当已有的端：[{key, label, description}]。项目没设端时为空（按系统内置的端清单识别）。"""
+    if not project:
+        return []
+    return [{"key": t.get("terminal_key") or t["name"], "label": t["name"], "description": t.get("description", "")}
+            for t in app.state.modules.terminals(project)]
 
 
 def _sync_project_terminals(app, item: dict | None, by: str | None = None) -> None:

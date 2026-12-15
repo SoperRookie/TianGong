@@ -32,7 +32,9 @@ const flat = computed(() => {
 /* 本项目的端：模块树第一层里 kind=terminal 的节点；通用 / 端到端 / 其他固定跟在后面 */
 const ends = computed(() => (scope.modules.tree || []).filter(n => n.kind === 'terminal').map(n => ({ key: n.terminal_key || n.name, label: n.name, node: n })))
 const FIXED = TERMINALS.filter(t => ['common', 'e2e', 'other'].includes(t.key))
-const endButtons = computed(() => ends.value.length ? [...ends.value, ...FIXED] : TERMINALS)
+// 只列项目自己的端 + 通用 / 端到端 / 其他：系统内置的 H5 / 游戏后台管理 / 商户后台不再默认出现，项目里有才显示
+// （需求里识别到的端会自动并入项目的端清单；不要的端在「模块与端」里删掉或取消即可）
+const endButtons = computed(() => { const l = [...ends.value, ...FIXED]; const cur = scope.terminal; return cur && !l.some(t => t.key === cur) ? [...ends.value, { key: cur, label: (TERMINALS.find(t => t.key === cur) || {}).label || cur }, ...FIXED] : l })   // 正选着的端不在清单里时也列出来，才取消得掉
 const isChosen = n => n.kind === 'terminal' ? scope.terminal === (n.terminal_key || n.name) : (scope.moduleId ? scope.moduleId === n.module_id : scope.module === n.name)
 function pick(n) {
   if (n.kind === 'terminal') return scope.setTerminal(scope.terminal === (n.terminal_key || n.name) ? '' : (n.terminal_key || n.name))

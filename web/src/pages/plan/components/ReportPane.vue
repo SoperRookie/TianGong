@@ -5,7 +5,7 @@ import { ref, computed, watch } from 'vue'
 import { api } from '@/api/client'
 import { useUiStore } from '@/stores/ui'
 import { fmtTime, copyText } from '@/utils/format'
-import { TgPanel, TgBadge, TgMd, TgEmpty, TgTable } from '@/components/ui'
+import { TgPanel, TgBadge, TgMd, TgEmpty, TgTable, TgSeg } from '@/components/ui'
 import RunBar from './RunBar.vue'
 import ReportCharts from './ReportCharts.vue'
 const props = defineProps({ plan: { type: Object, required: true }, canRun: Boolean, runId: { type: String, default: '' } })
@@ -19,6 +19,7 @@ watch(rid, v => emit('pick-run', v))
 const run = computed(() => runs.value.find(r => r.run_id === rid.value) || null)
 const report = computed(() => run.value?.report || null)
 const md = ref(''), mdLoading = ref(false), generating = ref(false)
+const mdView = ref('render')
 const showTable = ref(false), showMd = ref(false), showHow = ref(false)   // 文字明细默认收起，页面以图表为主
 async function loadMd() {
   md.value = ''
@@ -87,8 +88,8 @@ const byMod = computed(() => stats.value ? [{ module: '总体', ...stats.value }
         <TgTable v-if="showTable" :cols="mcols" :rows="byMod" row-key="module" dense><template #cell-pass="{ row }"><span class="ok">{{ row.pass }}</span></template><template #cell-fail="{ row }"><span :style="row.fail ? 'color:#db5361' : ''">{{ row.fail }}</span></template></TgTable>
       </TgPanel>
       <TgPanel class="mt" title="报告全文（Markdown）" :hint="mdLoading ? '加载中…' : '复制 / 下载的就是这一份'">
-        <template #actions><button type="button" class="btn small ghost" @click="showMd = !showMd">{{ showMd ? '收起' : '展开' }}</button></template>
-        <TgMd v-if="showMd" :text="md" />
+        <template #actions><TgSeg v-if="showMd" v-model="mdView" :items="[['render', '排版'], ['source', 'Markdown 源码']]" /><button type="button" class="btn small ghost" @click="showMd = !showMd">{{ showMd ? '收起' : '展开' }}</button></template>
+        <template v-if="showMd"><TgMd v-if="mdView === 'render'" :text="md" /><pre v-else class="pre md-src">{{ md }}</pre></template>
       </TgPanel>
       <TgPanel class="mt" title="这份报告是怎么生成的">
         <template #actions><button type="button" class="btn small ghost" @click="showHow = !showHow">{{ showHow ? '收起' : '展开' }}</button></template>
@@ -103,6 +104,7 @@ const byMod = computed(() => stats.value ? [{ module: '总体', ...stats.value }
   </template>
 </template>
 <style scoped>
+.md-src { max-height: 520px; margin: 0; }
 .rp-verdict { background: #fff; border: 1px solid var(--line); border-left: 4px solid var(--amber); border-radius: var(--radius); padding: 14px 16px; margin-bottom: 12px; }
 .rp-verdict.green { border-left-color: #2aa784; } .rp-verdict.red { border-left-color: #c8323f; }
 .rp-verdict-main { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }

@@ -246,6 +246,14 @@ async def test_章节归端模型判定_只认输入里的章节_空端与端到
     assert r["reasons"]["连赢活动统计"] == "按商户维度统计"
     user = llm.calls[0]["messages"][1]["content"]
     assert "连赢活动统计" in user and "按商户维度统计日榜" in user and "merchant_admin" in user
+    # 项目里设好的端：只把项目的端当「已有的端」交给模型（自己起名的端也在里面），内置清单里项目没用的不列；模型按它归，名称即 key
+    llm = StubLLM([json.dumps({"sections": [{"key": "连赢活动统计", "terminal": "代理后台"}, {"key": "PC", "terminal": "h5"}]}, ensure_ascii=False)])
+    own = [{"key": "代理后台", "label": "代理后台", "description": "代理商登录的管理端"}, {"key": "h5", "label": "H5"}]
+    r = await run_terminal_classify(llm, EXTRACTION_MODULES, None, own)
+    assert r["terminals"] == {"连赢活动统计": "代理后台", "PC": "h5"}
+    user = llm.calls[0]["messages"][1]["content"]
+    assert "本项目已经设好的端" in user and "- 代理后台（代理商登录的管理端）" in user and "- h5：H5" in user
+    assert "merchant_admin" not in user and "game_admin" not in user
 
 
 async def test_提取完成后三端汇总_模型判定与关键词兜底_人工改端进任务(client):
