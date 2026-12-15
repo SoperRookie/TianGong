@@ -7,16 +7,18 @@ import { useLoad } from '@/utils/useLoad'
 import { useAuthStore } from '@/stores/auth'
 import { useUiStore } from '@/stores/ui'
 import { useKeys } from '@/utils/useKeys'
-import { fmtTime, fmtSize } from '@/utils/format'
+import { fmtTime, fmtSize, copyText } from '@/utils/format'
 import { FAIL_REASONS, EXEC_STATUSES } from '@/utils/consts'
-import { TgBadge, TgPrio, TgSeg, TgEmpty, TgIcon, TgAttachPreview } from '@/components/ui'
+import { TgBadge, TgPrio, TgSeg, TgEmpty, TgIcon, TgAttachPreview, TgDialog, TgField } from '@/components/ui'
 import CaseSteps from './components/CaseSteps.vue'
 import TriageBox from './components/TriageBox.vue'
+import { usePlanItems } from './components/planItems'
 
 const route = useRoute(), router = useRouter(), auth = useAuthStore(), ui = useUiStore()
 const id = computed(() => String(route.params.id || '')), rid = computed(() => String(route.params.rid || ''))
 const base = computed(() => `/api/v1/plans/${id.value}/runs/${rid.value}`)
-const { data: plan, loading, error, reload } = useLoad(() => api.get(`/api/v1/plans/${id.value}`), { deps: [id] })
+const { data: plan, loading, error, reload } = useLoad(() => api.get(`/api/v1/plans/${id.value}`, { slim: 1 }), { deps: [id] })
+const { fullOf } = usePlanItems(() => id.value)
 const run = computed(() => (plan.value?.runs || []).find(r => r.run_id === rid.value) || null)
 const results = ref({}), summary = ref(null), attachments = ref([])
 watch(run, r => { if (r) { results.value = { ...(r.results || {}) }; summary.value = r.summary; attachments.value = [...(r.attachments || [])] } })
@@ -44,7 +46,19 @@ const filter = ref(String(route.query.f || '')), mine = ref(route.query.mine !==
 // 「只看分配给我 / 未分配的」默认勾着；但用例全分给了别人时（比如负责人分配完自己点进来）列表会是空的，
 // 看起来像没分配——地址里没明确带 mine 时，这种情况自动改成看全部
 let mineAuto = route.query.mine == null
-watch(() => plan.value?.items, its => { if (mineAuto && its?.length) { mineAuto = false; if (!its.some(i => !i.assignee || i.assignee === auth.me)) mine.value = false } }, { immediate: true })
+// 别人发来的链接（地址里带 sel）：那条用例分配给了别人时，勾着「只看分配给我」会把它筛掉、落到另一条上——打开时自动改成看全部
+let linked = String(route.query.sel || '')
+watch(() => plan.value?.items, its => {
+  if (!its?.length) return
+  if (linked) { const it = its.find(i => i.item_id === linked); linked = ''; if (it && it.assignee && it.assignee !== auth.me) { mine.value = false; mineAuto = false } }
+  if (mineAuto) { mineAuto = false; if (!its.some(i => !i.assignee || i.assignee === auth.me)) mine.value = false }
+}, { immediate: true })
+async function copyLink() {
+  // 链接固定带上当前选中的用例与筛选，并关掉「只看分配给我」：对方打开看到的就是这一条
+  const q = new URLSearchParams({ sel: selId.value, mine: '0', ...(filter.value ? { f: filter.value } : {}) })
+  await copyText(`${location.origin}${location.pathname}#/plans/${id.value}/run/${rid.value}?${q}`)
+  ui.toast('链接已复制，对方打开就是这条用例')
+}
 const othersCount = computed(() => items.value.filter(i => i.assignee && i.assignee !== auth.me).length)
 const segItems = computed(() => [['', '全部', total.value], ['todo', '待执行', total.value - done.value], ['pass', '通过', counts.value.pass], ['fail', '失败', counts.value.fail], ['blocked', '阻塞', counts.value.blocked], ['skipped', '跳过', counts.value.skipped]])
 const isMine = i => !i.assignee || i.assignee === auth.me
@@ -57,16 +71,21 @@ const list = computed(() => items.value.filter(i => {
   return true
 }))
 const groups = computed(() => { const g = new Map(); list.value.forEach(i => { const k = i.module || '（无模块）'; if (!g.has(k)) g.set(k, []); g.get(k).push(i) }); return [...g.entries()] })
+// 左侧是按模块分组显示的，同一模块的用例在计划里不一定挨着：上一条 / 下一条 / 下一条待执行都按显示顺序走
+// （原来按计划里的原始顺序，打完一个模块的最后一条会跳到下一个模块的中间）
+const ordered = computed(() => groups.value.flatMap(g => g[1]))
 watch([filter, mine], ([f, m]) => router.replace({ query: { ...route.query, f: f || undefined, mine: m ? undefined : '0' } }))
 
 /* 选中项（进 query sel） */
 const selId = ref(String(route.query.sel || ''))
 const sel = computed(() => items.value.find(i => i.item_id === selId.value) || null)
+// 选中这条的完整内容（步骤、前置）：计划是精简取的，选中时再取这一条
+const selFull = computed(() => fullOf(sel.value))
 const selResult = computed(() => sel.value ? results.value[sel.value.item_id] || null : null)
-watch(list, l => { if (!l.length) return; if (!selId.value || !l.some(i => i.item_id === selId.value)) selId.value = (l.find(i => !results.value[i.item_id]) || l[0]).item_id }, { immediate: true })
-watch(selId, v => { if (v !== String(route.query.sel || '')) router.replace({ query: { ...route.query, sel: v || undefined } }); failOpen.value = false; blockOpen.value = false; triageOpen.value = !!(results.value[v]?.triage); nextTick(() => document.querySelector(`[data-item="${v}"]`)?.scrollIntoView({ block: 'nearest' })) })
-function move(d) { const l = list.value; if (!l.length) return; const i = l.findIndex(x => x.item_id === selId.value); selId.value = l[Math.max(0, Math.min(l.length - 1, i + d))].item_id }
-function nextTodo() { const l = list.value, i = l.findIndex(x => x.item_id === selId.value); const nx = l.slice(i + 1).find(x => !results.value[x.item_id]) || l.find(x => !results.value[x.item_id]); if (nx) selId.value = nx.item_id }
+watch(ordered, l => { if (!l.length) return; if (!selId.value || !l.some(i => i.item_id === selId.value)) selId.value = (l.find(i => !results.value[i.item_id]) || l[0]).item_id }, { immediate: true })
+watch(selId, v => { if (v !== String(route.query.sel || '')) router.replace({ query: { ...route.query, sel: v || undefined } }); failOpen.value = false; blockOpen.value = false; skipOpen.value = false; triageOpen.value = !!(results.value[v]?.triage); nextTick(() => document.querySelector(`[data-item="${v}"]`)?.scrollIntoView({ block: 'nearest' })) })
+function move(d) { const l = ordered.value; if (!l.length) return; const i = l.findIndex(x => x.item_id === selId.value); selId.value = l[Math.max(0, Math.min(l.length - 1, i + d))].item_id }
+function nextTodo() { const l = ordered.value, i = l.findIndex(x => x.item_id === selId.value); const nx = l.slice(i + 1).find(x => !results.value[x.item_id]) || l.find(x => !results.value[x.item_id]); if (nx) selId.value = nx.item_id }
 
 /* 认领：未分配的用例先领到自己名下（不用先执行，也不用回计划里分配） */
 const unclaimed = computed(() => list.value.filter(i => !i.assignee))
@@ -105,6 +124,7 @@ const proxyTag = computed(() => sel.value?.assignee && sel.value.assignee !== au
 const failOpen = ref(false), blockOpen = ref(false), triageOpen = ref(false), submitting = ref(false)
 const fail = ref({ reason: '系统缺陷', step: 0, note: '', files: [] })
 const block = ref({ note: '' })
+const skipOpen = ref(false), skip = ref({ note: '' })
 const lastMsg = ref('')
 const STATUS_LABEL = Object.fromEntries(EXEC_STATUSES)
 async function submit(status, note = '', reason = '') {
@@ -117,16 +137,48 @@ async function submit(status, note = '', reason = '') {
     if (!item.assignee) item.assignee = auth.me
     if (status === 'fail' && fail.value.files.length) await uploadFiles(fail.value.files, item.item_id)
     lastMsg.value = `已记录 ${item.case_id}：${STATUS_LABEL[status]}${r.results[item.item_id]?.on_behalf_of ? '（代执行）' : ''}`
-    failOpen.value = false; blockOpen.value = false
-    fail.value = { reason: '系统缺陷', step: 0, note: '', files: [] }; block.value = { note: '' }
+    failOpen.value = false; blockOpen.value = false; skipOpen.value = false
+    fail.value = { reason: '系统缺陷', step: 0, note: '', files: [] }; block.value = { note: '' }; skip.value = { note: '' }
     if (status === 'fail') triageOpen.value = true
     else nextTodo()
   } catch (e) { ui.error(e) } finally { submitting.value = false }
 }
+// 还原为待执行：点错了，或跳过之后又要测——结果撤掉，原来那次留在复测历史里
+async function resetResult() {
+  if (!sel.value || lock.value || submitting.value || !selResult.value) return
+  const item = sel.value
+  submitting.value = true
+  try {
+    const r = await api.post(`${base.value}/results`, { items: [{ item_id: item.item_id, status: 'todo' }] })
+    results.value = r.results; summary.value = r.summary; triageOpen.value = false
+    lastMsg.value = `已还原 ${item.case_id} 为待执行`
+  } catch (e) { ui.error(e) } finally { submitting.value = false }
+}
+/* 整个模块一起跳过：计划里混进了不属于这次需求的模块时，不用一条条点 */
+const canExec = i => !i.assignee || i.assignee === auth.me || canProxy.value
+const bulkTodo = arr => arr.filter(i => !results.value[i.item_id] && canExec(i))
+const bulk = ref({ open: false, mod: '', ids: [], note: '', busy: false })
+function openBulkSkip(mod, arr) { bulk.value = { open: true, mod, ids: bulkTodo(arr).map(i => i.item_id), note: '', busy: false } }
+async function confirmBulkSkip() {
+  const b = bulk.value
+  if (!b.ids.length || b.busy) return
+  b.busy = true
+  try {
+    const r = await api.post(`${base.value}/results`, { items: b.ids.map(item_id => ({ item_id, status: 'skipped', note: b.note.trim() })) })
+    results.value = r.results; summary.value = r.summary
+    const ids = new Set(b.ids)
+    items.value.forEach(i => { if (ids.has(i.item_id) && !i.assignee) i.assignee = auth.me })
+    lastMsg.value = `已跳过「${b.mod}」${b.ids.length} 条`
+    b.open = false
+    if (sel.value && results.value[sel.value.item_id]) nextTodo()
+  } catch (e) { ui.error(e) } finally { b.busy = false }
+}
 function onPass() { submit('pass') }
-function onSkip() { submit('skipped') }
-function onFail() { if (lock.value) return; blockOpen.value = false; failOpen.value = true; nextTick(() => document.getElementById('fail-note')?.focus()) }
-function onBlock() { if (lock.value) return; failOpen.value = false; blockOpen.value = true; nextTick(() => document.getElementById('block-note')?.focus()) }
+// 跳过：先让填原因（可不填，直接回车就记录）——测试报告会把跳过原因写进风险，没填的写「未提供」
+function onSkip() { if (lock.value) return; if (skipOpen.value) return confirmSkip(); failOpen.value = false; blockOpen.value = false; skipOpen.value = true; nextTick(() => document.getElementById('skip-note')?.focus()) }
+function confirmSkip() { submit('skipped', skip.value.note.trim()) }
+function onFail() { if (lock.value) return; blockOpen.value = false; skipOpen.value = false; failOpen.value = true; nextTick(() => document.getElementById('fail-note')?.focus()) }
+function onBlock() { if (lock.value) return; failOpen.value = false; skipOpen.value = false; blockOpen.value = true; nextTick(() => document.getElementById('block-note')?.focus()) }
 function confirmFail() {
   const f = fail.value
   if (!f.note.trim()) return ui.toast('失败须填写原因 / 缺陷号', 'warn')
@@ -136,8 +188,8 @@ function confirmFail() {
 function confirmBlock() { if (!block.value.note.trim()) return ui.toast('阻塞须填写原因', 'warn'); submit('blocked', block.value.note.trim()) }
 useKeys({
   p: onPass, f: onFail, b: onBlock, s: onSkip, j: () => move(1), k: () => move(-1),
-  escape: () => { if (failOpen.value || blockOpen.value) { failOpen.value = false; blockOpen.value = false } else if (triageOpen.value) triageOpen.value = false },
-  'mod+enter': () => { if (failOpen.value) confirmFail(); else if (blockOpen.value) confirmBlock() },
+  escape: () => { if (failOpen.value || blockOpen.value || skipOpen.value) { failOpen.value = false; blockOpen.value = false; skipOpen.value = false } else if (triageOpen.value) triageOpen.value = false },
+  'mod+enter': () => { if (failOpen.value) confirmFail(); else if (blockOpen.value) confirmBlock(); else if (skipOpen.value) confirmSkip() },
 })
 
 /* 附件（失败截图 / 单条附件） */
@@ -187,7 +239,7 @@ const rCls = s => ({ pass: 'pass', fail: 'fail', blocked: 'block', skipped: 'ski
         </div>
         <div class="list-scroll">
           <template v-for="[mod, arr] in groups" :key="mod">
-            <div class="grp"><span class="ellipsis" :title="mod">{{ mod }}</span><span>{{ arr.filter(i => results[i.item_id]).length }} / {{ arr.length }}</span></div>
+            <div class="grp"><span class="ellipsis" :title="mod">{{ mod }}</span><a v-if="active && canRun && bulkTodo(arr).length" class="link grp-skip" :title="`把「${mod}」里还没执行的 ${bulkTodo(arr).length} 条一起标为跳过（可填原因）`" @click.stop="openBulkSkip(mod, arr)">跳过待执行</a><span>{{ arr.filter(i => results[i.item_id]).length }} / {{ arr.length }}</span></div>
             <div v-for="i in arr" :key="i.item_id" class="item exec-item" :class="{ sel: i.item_id === selId }" :data-item="i.item_id" @click="selId = i.item_id">
               <span class="r" :class="rCls(results[i.item_id]?.status)">{{ results[i.item_id] ? STATUS_LABEL[results[i.item_id].status] : '待执行' }}</span>
               <TgPrio :p="i.priority" /><span class="ttl" :title="`${i.case_id}  ${i.title}`">{{ i.title }}</span>
@@ -204,17 +256,18 @@ const rCls = s => ({ pass: 'pass', fail: 'fail', blocked: 'block', skipped: 'ski
           <div class="detail-top">
             <span class="id">{{ sel.case_id }}</span><TgPrio :p="sel.priority" /><span class="tag" :title="sel.module">{{ (sel.module || '无模块').slice(0, 30) }}</span>
             <TgBadge v-if="selResult" :status="selResult.status" /><span v-else class="badge gray">待执行</span>
+            <button type="button" class="btn small ghost share" title="复制这条用例的链接，发给别人打开就是这一条" @click="copyLink"><TgIcon name="link" :size="13" /> 复制链接</button>
             <span class="meta">快照 v{{ sel.version_no }} · 执行人 {{ sel.assignee || '未分配' }}<button v-if="!sel.assignee && canClaim" type="button" class="btn small claim" @click="claim([sel.item_id])">认领</button><template v-if="selResult"> · {{ selResult.by }} {{ fmtTime(selResult.at) }}<template v-if="selResult.on_behalf_of"> · 代 {{ selResult.on_behalf_of }} 执行</template> · 复测 {{ selResult.history?.length || 0 }}</template></span>
           </div>
           <div class="detail-title">{{ sel.title }}</div>
           <div v-if="sel.drift" class="information" style="margin-bottom:10px"><span>{{ sel.drift.reason }}，这里显示的还是加入计划时的内容（快照 v{{ sel.version_no }}）。<a v-if="sel.drift.state === 'newer' && canManage" class="link" @click="syncItem(sel)">更新到最新内容</a><template v-else-if="sel.drift.state === 'newer'">需要计划负责人更新。</template></span></div>
           <div v-if="selResult?.stale" class="attention" style="margin-bottom:10px"><TgIcon name="alert" :size="14" /> 本轮结果是按更新前的用例内容记录的，建议按最新内容复测。</div>
-          <CaseSteps :snapshot="sel.snapshot" :result="selResult" :failed-step="selResult?.triage?.failed_step || 0" />
+          <CaseSteps :snapshot="selFull?.snapshot || sel.snapshot" :result="selResult" :failed-step="selResult?.triage?.failed_step || 0" />
           <div v-if="selResult && (selResult.status === 'fail' || selResult.status === 'blocked')" class="attention" style="margin-top:10px">
             <TgIcon name="alert" :size="14" /><div style="flex:1"><b>{{ selResult.status === 'fail' ? '失败' : '阻塞' }}：</b><span v-if="selResult.reason" class="tag">{{ selResult.reason }}</span> {{ selResult.note || '（没填）' }}<template v-if="selResult.triage"> · AI 归因：<b>{{ selResult.triage.category }}</b>（置信度 {{ selResult.triage.confidence }}）<span v-if="selResult.triage.adopted" class="tag">已采纳</span></template></div>
             <button v-if="selResult.status === 'fail'" type="button" class="btn small" @click="triageOpen = !triageOpen">{{ triageOpen ? '收起归因' : (selResult.triage ? '查看归因' : 'AI 归因') }}</button>
           </div>
-          <div v-if="selResult?.note && selResult.status !== 'fail' && selResult.status !== 'blocked'" class="tiny muted" style="margin-top:8px">说明：{{ selResult.note }}</div>
+          <div v-if="selResult?.note && selResult.status !== 'fail' && selResult.status !== 'blocked'" class="tiny muted" style="margin-top:8px">{{ selResult.status === 'skipped' ? '跳过原因' : '说明' }}：{{ selResult.note }}</div>
           <div v-if="lock" class="information" style="margin-top:12px">{{ lock }}</div>
           <div v-else class="detail-actions result-row">
             <button type="button" class="btn success solid" :disabled="submitting" @click="onPass"><kbd>P</kbd> 通过</button>
@@ -222,11 +275,12 @@ const rCls = s => ({ pass: 'pass', fail: 'fail', blocked: 'block', skipped: 'ski
             <button type="button" class="btn" :disabled="submitting" @click="onBlock"><kbd>B</kbd> 阻塞</button>
             <button type="button" class="btn" :disabled="submitting" @click="onSkip"><kbd>S</kbd> 跳过</button>
             <template v-if="canAttach"><button type="button" class="btn" @click="fileInput?.click()"><TgIcon name="upload" :size="14" /> 附件</button><input ref="fileInput" type="file" multiple hidden @change="uploadFiles($event.target.files, sel.item_id)" /></template>
+            <button v-if="selResult" type="button" class="btn ghost" :disabled="submitting" title="撤掉这条的结果，回到待执行；原来的结果留在复测历史里" @click="resetResult">还原为待执行</button>
             <span v-if="proxyTag" class="ai">代 {{ sel.assignee }} 执行</span>
           </div>
           <div v-if="failOpen" class="fail-form">
             <div><div class="tiny" style="font-weight:700;margin-bottom:5px">失败分类（必填）</div><select v-model="fail.reason" class="select" style="width:100%"><option v-for="r in FAIL_REASONS" :key="r">{{ r }}</option></select></div>
-            <div><div class="tiny" style="font-weight:700;margin-bottom:5px">失败步骤</div><select v-model="fail.step" class="select" style="width:100%"><option :value="0">未指定</option><option v-for="(s, i) in (sel.snapshot?.steps || [])" :key="i" :value="i + 1">第 {{ i + 1 }} 步</option></select></div>
+            <div><div class="tiny" style="font-weight:700;margin-bottom:5px">失败步骤</div><select v-model="fail.step" class="select" style="width:100%"><option :value="0">未指定</option><option v-for="(s, i) in (selFull?.snapshot?.steps || [])" :key="i" :value="i + 1">第 {{ i + 1 }} 步</option></select></div>
             <div class="full"><textarea id="fail-note" v-model="fail.note" class="field" rows="3" placeholder="原因 / 缺陷号（必填）：实际结果是什么" /></div>
             <div class="full drop" @dragover.prevent @drop.prevent="fail.files = [...fail.files, ...$event.dataTransfer.files]">
               <label style="cursor:pointer"><TgIcon name="upload" :size="14" /> 拖放或选择截图 · 记录失败后自动上传并关联本条 · AI 归因会读取截图 <input type="file" multiple hidden accept="image/*,.log,.txt,.mp4,.zip" @change="fail.files = [...fail.files, ...$event.target.files]" /></label>
@@ -238,10 +292,14 @@ const rCls = s => ({ pass: 'pass', fail: 'fail', blocked: 'block', skipped: 'ski
             <div class="full"><div class="tiny" style="font-weight:700;margin-bottom:5px">阻塞原因（必填）</div><textarea id="block-note" v-model="block.note" class="field" rows="2" placeholder="环境 / 依赖 / 数据等阻塞原因，或缺陷号" /></div>
             <div class="full row" style="justify-content:flex-end"><button type="button" class="btn small" @click="blockOpen = false">取消 <kbd>Esc</kbd></button><button type="button" class="btn small primary" :disabled="submitting" @click="confirmBlock">记录阻塞并跳下一条 <kbd>{{ $mod }}⏎</kbd></button></div>
           </div>
-          <TriageBox v-if="triageOpen && selResult?.status === 'fail'" :plan-id="id" :run-id="rid" :item="sel" :result="selResult" :active="active" :can-run="canRun" @updated="onTriaged" @close="triageOpen = false" />
+          <div v-if="skipOpen" class="fail-form" style="border-color:#e1e7f0;background:#f8fafc">
+            <div class="full"><div class="tiny" style="font-weight:700;margin-bottom:5px">跳过原因（建议填，测试报告会引用）</div><textarea id="skip-note" v-model="skip.note" class="field" rows="2" placeholder="例如：本期不涉及 / 环境不具备 / 与 TC-xxx 重复 / 留到下一轮" @keydown.enter.exact.prevent="confirmSkip" /></div>
+            <div class="full row" style="justify-content:flex-end"><button type="button" class="btn small" @click="skipOpen = false">取消 <kbd>Esc</kbd></button><button type="button" class="btn small primary" :disabled="submitting" @click="confirmSkip">记录跳过并跳下一条 <kbd>⏎</kbd></button></div>
+          </div>
+          <TriageBox v-if="triageOpen && selResult?.status === 'fail'" :plan-id="id" :run-id="rid" :item="selFull || sel" :result="selResult" :active="active" :can-run="canRun" @updated="onTriaged" @close="triageOpen = false" />
           <div v-if="selAtts.length" class="mt"><div class="tiny" style="font-weight:700;margin-bottom:4px">本条附件</div><div class="row"><span v-for="a in selAtts" :key="a.att_id" class="tag link" title="点击预览" @click="preview = a">{{ a.filename }} · {{ fmtSize(a.size) }}</span></div></div>
           <TgAttachPreview v-model="preview" :list="selAtts" :url="a => `/api/v1/plans/${id}/attachments/${a.att_id}`" />
-          <div v-if="selResult?.history?.length" class="mt"><div class="tiny" style="font-weight:700;margin-bottom:4px">复测历史</div><div class="list"><div v-for="(h, i) in selResult.history" :key="i"><TgBadge :status="h.status" /> {{ h.by }} · {{ fmtTime(h.at) }}<span v-if="h.reason" class="tag" style="margin-left:4px">{{ h.reason }}</span><span v-if="h.note" class="muted"> · {{ h.note }}</span></div></div></div>
+          <div v-if="selResult?.history?.length" class="mt"><div class="tiny" style="font-weight:700;margin-bottom:4px">复测历史</div><div class="list"><div v-for="(h, i) in selResult.history" :key="i"><TgBadge :status="h.status" /> {{ h.by }} · {{ fmtTime(h.at) }}<span v-if="h.reason" class="tag" style="margin-left:4px">{{ h.reason }}</span><span v-if="h.note" class="muted"> · {{ h.note }}</span><span v-if="h.cleared_by" class="muted"> · {{ h.cleared_by }} 还原为待执行</span></div></div></div>
         </template>
         <TgEmpty v-else :title="mine && othersCount ? '没有分配给我的用例' : '没有用例'" :hint="mine && othersCount ? `计划里的 ${othersCount} 条用例分配给了其他人；取消左侧「只看分配给我 / 未分配的」可以查看，有分配权限的可以代为执行。` : '调整左侧筛选，或回计划加入用例。'" />
       </div>
@@ -252,12 +310,22 @@ const rCls = s => ({ pass: 'pass', fail: 'fail', blocked: 'block', skipped: 'ski
       <span class="kbd-hint"><kbd>j</kbd><kbd>k</kbd> 移动 · <kbd>P</kbd><kbd>F</kbd><kbd>B</kbd><kbd>S</kbd> 结果 · <kbd>{{ $mod }}⏎</kbd> 提交失败 / 阻塞 · <kbd>Esc</kbd> 收起</span>
       <span class="undo" @click="nextTodo">跳到下一条待执行</span>
     </div>
+    <TgDialog v-model="bulk.open" title="跳过整个模块的待执行用例" :ok="`跳过 ${bulk.ids.length} 条`" :busy="bulk.busy" @ok="confirmBulkSkip">
+      <div class="small" style="margin-bottom:10px">「{{ bulk.mod }}」里还没执行的 <b>{{ bulk.ids.length }}</b> 条会标为跳过；已经有结果的、分配给别人而你不能代执行的不动。跳过后可以逐条「还原为待执行」。</div>
+      <TgField label="跳过原因" hint="可不填；测试报告会引用"><textarea v-model="bulk.note" class="field" rows="2" placeholder="例如：不属于本次需求范围" autofocus /></TgField>
+    </TgDialog>
   </template>
 </template>
 <style scoped>
 .btn.disabled { pointer-events: none; opacity: .5; }
+/* 左侧清单与右侧详情各自滚动：整块高度跟着窗口走，清单再长也不用拖整页 */
+.workbench { height: calc(100vh - 262px); min-height: 420px; }
+.workbench > .panel { min-height: 0; }
+.detail-pane { overflow: auto; }
+.btn.share { margin-left: auto; height: 22px; padding: 0 8px; font-size: 11.5px; }
 .list-tools .seg { flex-wrap: wrap; }
-.grp .ellipsis { max-width: 220px; }
+.grp .ellipsis { max-width: 170px; }
+.grp-skip { margin-left: auto; margin-right: 10px; font-weight: 400; white-space: nowrap; }
 .detail-top .meta { flex-basis: 100%; margin-left: 0; }
 .list-tools .field { width: 100%; height: 28px; }
 .btn.claim { height: 20px; padding: 0 8px; margin-left: 6px; font-size: 11.5px; }

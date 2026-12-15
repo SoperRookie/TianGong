@@ -74,6 +74,8 @@ class TaskStore:
         self._doc = DocStore("tasks")
         self._records: dict[str, TaskRecord] = self._load()
         self._jobs: dict[str, asyncio.Task] = {}
+        self.rev = 0
+        self._revs: dict[str, int] = {}
 
     def _load(self) -> dict[str, TaskRecord]:
         from app.db import load_with_migration
@@ -99,7 +101,13 @@ class TaskStore:
         from app.db import persist_async
 
         self._sorted = None  # 排序缓存失效
+        self.rev += 1        # 版本号：全局一个、每个任务一个，按「任务没变就不重算」做缓存的地方用
+        self._revs[record.task_id] = self.rev
         persist_async(self._doc.put, record.task_id, record.model_dump())
+
+    def rev_of(self, task_id: str) -> int:
+        """这个任务的版本号（每次保存加一；没保存过为 0）。"""
+        return self._revs.get(task_id, 0)
 
     def new_task_dir(self) -> tuple[str, Path]:
         task_id = uuid.uuid4().hex[:12]

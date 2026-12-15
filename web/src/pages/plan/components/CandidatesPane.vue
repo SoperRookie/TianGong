@@ -17,7 +17,8 @@ const { page, size, total, rows: pageCases } = usePager(cases, { resetOn: [taskI
 const taskLabel = t => `${t.source || t.task_id} · 已通过 ${t.approved} 条 · ${fmtTime(t.created_at).slice(0, 10)}`
 async function loadTasks() {
   try { tasks.value = (await api.get(`${base.value}/candidates`)).tasks || [] } catch (e) { ui.error(e); return }
-  if (!taskId.value && tasks.value.length) taskId.value = tasks.value[0].task_id
+  // 不预选任务：原来默认选中第一个，没留意就把别的需求的用例加进了计划；只有一个任务时才直接选上
+  if (!taskId.value && tasks.value.length === 1) taskId.value = tasks.value[0].task_id
 }
 let timer = null
 async function loadCases() {
@@ -83,13 +84,19 @@ async function addPicked() {
     ui.toast(`已加入 ${added} 条`); emit('reload'); loadCases()
   } catch (e) { ui.error(e) } finally { selAdding.value = false }
 }
+// 草稿按模块分组：混进了不属于这次需求的模块时，点模块名前的勾整组取消
+const draftGroups = computed(() => { const g = new Map(); (draft.value?.selected || []).forEach(c => { const k = c.module || '（无模块）'; if (!g.has(k)) g.set(k, []); g.get(k).push(c) }); return [...g.entries()] })
+const grpKeys = arr => arr.filter(c => !inPlan.value.has(c.key)).map(c => c.key)
+const grpOn = arr => { const ks = grpKeys(arr); return ks.length > 0 && ks.every(k => picked.value.has(k)) }
+function toggleGroup(arr) { const s = new Set(picked.value), on = grpOn(arr); grpKeys(arr).forEach(k => on ? s.delete(k) : s.add(k)); picked.value = s }
+function toggleTask(tid) { const l = sel.value.task_ids; sel.value.task_ids = l.includes(tid) ? l.filter(x => x !== tid) : [...l, tid] }
 function togglePick(k) { const s = new Set(picked.value); s.has(k) ? s.delete(k) : s.add(k); picked.value = s }
 </script>
 <template>
   <div v-if="!canManage" class="information">只有计划管理权限（测试负责人 / 项目管理员）可以把用例加入计划。</div>
   <template v-else>
     <div class="filters" style="margin-bottom:10px">
-      <select v-model="taskId" class="select" style="max-width:360px"><option v-if="!tasks.length" value="">本项目还没有「已通过」的用例</option><option v-for="t in tasks" :key="t.task_id" :value="t.task_id">{{ taskLabel(t) }}</option></select>
+      <select v-model="taskId" class="select" style="max-width:520px" :title="tasks.find(t => t.task_id === taskId)?.source || ''"><option value="">{{ tasks.length ? '请选择要从哪个任务加入用例' : '本项目还没有「已通过」的用例' }}</option><option v-for="t in tasks" :key="t.task_id" :value="t.task_id">{{ taskLabel(t) }}</option></select>
       <select v-model="module" class="select"><option value="">全部模块</option><option v-for="m in modules" :key="m" :value="m">{{ m || '（无模块）' }}</option></select>
       <select v-model="priority" class="select"><option value="">优先级：全部</option><option v-for="p in PRIORITIES" :key="p" :value="p">{{ p }}</option></select>
       <input v-model="kw" class="field" style="width:180px" placeholder="关键词（编号 / 标题 / 关键词）" />
@@ -98,7 +105,7 @@ function togglePick(k) { const s = new Set(picked.value); s.has(k) ? s.delete(k)
       <button type="button" class="btn small" :disabled="adding || !addable.length" @click="add(true)">按筛选全量加入 {{ addable.length }}</button>
       <button type="button" class="btn primary small" :disabled="adding || !selected.size" @click="add(false)">加入选中 {{ selected.size || '' }}</button>
     </div>
-    <TgTable :cols="cols" :rows="pageCases" row-key="uid" :loading="loading" dense selectable v-model:selected="selected" empty="该筛选条件下没有可加入的已通过用例" empty-hint="候选池只列评审通过的正式用例">
+    <TgTable :cols="cols" :rows="pageCases" row-key="uid" :loading="loading" dense selectable v-model:selected="selected" :empty="taskId ? '该筛选条件下没有可加入的已通过用例' : '先选择任务'" :empty-hint="taskId ? '候选池只列评审通过的正式用例' : '在左上角选择要从哪个任务（需求）加入用例，选好后这里列出它已通过的用例'">
       <template #cell-case_id="{ row }"><span class="mono">{{ row.case_id }}</span><div class="sub">v{{ row.version || 1 }}</div></template>
       <template #cell-title="{ row }">{{ row.title }}<div v-if="row.keywords" class="sub">{{ row.keywords }}</div></template>
       <template #cell-module="{ row }"><span class="small">{{ row.module || '—' }}</span></template>
@@ -115,7 +122,7 @@ function togglePick(k) { const s = new Set(picked.value); s.has(k) ? s.delete(k)
         <TgField label="条数上限" hint="0 = 不限"><input v-model="sel.budget" type="number" min="0" class="field" /></TgField>
         <TgField label="重点模块" hint="模块专项必填，逗号分隔"><input v-model="sel.focus_modules" class="field" placeholder="如：活动入口，奖励领取" /></TgField>
         <TgField label="变更摘要" hint="变更影响回归的依据；留空自动带最近一次需求变更分析"><textarea v-model="sel.change_summary" class="field" rows="3" /></TgField>
-        <TgField label="只从这些任务挑" hint="不选 = 本项目全部有正式用例的任务"><select v-model="sel.task_ids" class="select" multiple size="4"><option v-for="t in tasks" :key="t.task_id" :value="t.task_id">{{ t.source || t.task_id }}（{{ t.approved }}）</option></select></TgField>
+        <TgField label="只从这些任务挑" hint="不选 = 本项目全部有正式用例的任务"><div class="task-pick"><label v-for="t in tasks" :key="t.task_id" :title="t.source || t.task_id"><input type="checkbox" :checked="sel.task_ids.includes(t.task_id)" @change="toggleTask(t.task_id)" /><span>{{ t.source || t.task_id }}<i class="muted">　已通过 {{ t.approved }} 条 · {{ fmtTime(t.created_at).slice(0, 10) }}</i></span></label><div v-if="!tasks.length" class="tiny muted">本项目还没有「已通过」的用例</div></div></TgField>
         <button type="button" class="btn primary" :disabled="selRunning" @click="runSelect"><span v-if="selRunning" class="spinner" /> {{ selRunning ? 'AI 挑选中（候选每 300 条一批）…' : (draft ? '重新挑选' : 'AI 挑选') }}</button>
       </div>
       <div>
@@ -125,10 +132,13 @@ function togglePick(k) { const s = new Set(picked.value); s.has(k) ? s.delete(k)
           <div v-if="draft.excluded_summary" class="tiny muted" style="margin-bottom:4px">没选：{{ draft.excluded_summary }}</div>
           <div v-if="draft.coverage_note" class="tiny" style="color:#d68a28;margin-bottom:6px">{{ draft.coverage_note }}</div>
           <div class="list sel-list">
-            <div v-for="c in draft.selected" :key="c.key" class="row" style="flex-wrap:nowrap;align-items:flex-start">
+            <template v-for="[mod, arr] in draftGroups" :key="mod">
+            <label class="sel-grp" title="勾 / 取消整个模块"><input type="checkbox" :checked="grpOn(arr)" :disabled="!grpKeys(arr).length" @change="toggleGroup(arr)" /><b>{{ mod }}</b><span class="muted">勾选 {{ arr.filter(c => picked.has(c.key) && !inPlan.has(c.key)).length }} / {{ arr.length }}</span></label>
+            <div v-for="c in arr" :key="c.key" class="row" style="flex-wrap:nowrap;align-items:flex-start">
               <input type="checkbox" :checked="picked.has(c.key)" :disabled="inPlan.has(c.key)" @change="togglePick(c.key)" />
               <div style="min-width:0;flex:1"><span class="mono">{{ c.case_id }}</span> <TgPrio :p="c.priority" /> <TgBadge v-if="inPlan.has(c.key)" status="approved" text="已在计划" /><span v-if="c.failed_recent" class="badge red" style="margin-left:4px">最近失败</span><div>{{ c.title }}</div><div class="tiny muted">{{ c.module }} · {{ c.reason }}<span v-if="c.by === 'program'" class="tag" style="margin-left:4px">程序兜底</span></div></div>
             </div>
+            </template>
             <TgEmpty v-if="!draft.selected.length" title="没有选中任何用例" />
           </div>
           <div class="row" style="justify-content:flex-end;margin-top:10px"><button type="button" class="btn primary" :disabled="selAdding" @click="addPicked">加入勾选 {{ [...picked].filter(k => !inPlan.has(k)).length }} 条</button></div>
@@ -138,7 +148,14 @@ function togglePick(k) { const s = new Set(picked.value); s.has(k) ? s.delete(k)
   </TgDialog>
 </template>
 <style scoped>
-.grid-sel { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 18px; }
+.grid-sel { display: grid; grid-template-columns: 340px minmax(0, 1fr); gap: 18px; }
+/* 任务名（需求文档名）整行显示、长了换行：原来是多选下拉，名字一长就被截掉看不全 */
+.task-pick { max-height: 190px; overflow: auto; border: 1px solid #dfe5ee; border-radius: 6px; padding: 4px 8px; }
+.task-pick label { display: flex; gap: 6px; align-items: flex-start; padding: 4px 0; font-size: 12.5px; cursor: pointer; }
+.task-pick label span { flex: 1; min-width: 0; word-break: break-all; line-height: 1.45; }
+.task-pick label i { font-style: normal; font-size: 11.5px; white-space: nowrap; }
+.sel-grp { display: flex; gap: 8px; align-items: center; padding: 7px 0 5px !important; font-size: 12px; cursor: pointer; position: sticky; top: 0; background: #fff; z-index: 1; }
+.sel-grp span { font-size: 11.5px; }
 .sel-list { max-height: 420px; overflow: auto; }
 .sel-list > div { padding: 8px 0; }
 </style>

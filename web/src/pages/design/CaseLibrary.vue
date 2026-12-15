@@ -35,31 +35,19 @@ const drawer = ref({ open: false, row: null })
 const planDlg = ref({ open: false, plan: '', plans: [], busy: false })
 
 // 模块筛选按用例归属的项目模块（后端把用例上的文档模块名对到模块树，见 app/module_links.py）：选上级模块连下级一起算，none = 未归属
-const { data, loading, error, reload } = useLoad(() => api.get('/api/v1/cases', { ...scope.query, module_id: scope.moduleId || undefined, priority: priority.value, exec_status: execStatus.value, created_by: creator.value, source: source.value, case_id: f.value.case_id, title: f.value.title, keywords: f.value.keywords, steps: f.value.steps, keyword: f.value.kw, page: page.value, page_size: size.value }),
-  { deps: [() => scope.project, () => scope.line, () => scope.moduleId, priority, execStatus, creator, source, f, page, size] })
-watch([priority, execStatus, creator, source, f, () => scope.moduleId, () => scope.project], () => { page.value = 1 })
+const { data, loading, error, reload } = useLoad(() => api.get('/api/v1/cases', { ...scope.query, module_id: scope.moduleId || undefined, terminal: terminal.value || scope.terminal || undefined, priority: priority.value, exec_status: execStatus.value, created_by: creator.value, source: source.value, case_id: f.value.case_id, title: f.value.title, keywords: f.value.keywords, steps: f.value.steps, keyword: f.value.kw, page: page.value, page_size: size.value }),
+  { deps: [() => scope.project, () => scope.line, () => scope.moduleId, terminal, () => scope.terminal, priority, execStatus, creator, source, f, page, size] })
+watch([priority, execStatus, creator, source, f, terminal, () => scope.terminal, () => scope.moduleId, () => scope.project], () => { page.value = 1 })
 watch([priority, execStatus, creator, source, f, page, size, terminal], () => router.replace({ query: { priority: priority.value || undefined, exec_status: execStatus.value || undefined, created_by: creator.value || undefined, source: source.value || undefined, case_id: f.value.case_id || undefined, title: f.value.title || undefined, keywords: f.value.keywords || undefined, steps: f.value.steps || undefined, kw: f.value.kw || undefined, page: page.value > 1 ? page.value : undefined, page_size: size.value !== 20 ? size.value : undefined, terminal: terminal.value || undefined } }))
 watch(data, d => { if (d) selected.value = new Set(); scope.moduleIdCounts = d?.module_id_counts || null })
 onBeforeUnmount(() => { scope.moduleIdCounts = null; if (scope.moduleId === 'none') scope.setModule('') })
 
-// 端：用例行没有端字段，按所属任务的 case_terminals 补（按任务缓存）
-const termCache = ref({})
-async function ensureTerminals(rows) {
-  const ids = [...new Set(rows.map(r => r.task_id))].filter(id => !termCache.value[id])
-  await Promise.all(ids.map(async id => { try { const d = await api.get(`/api/v1/tasks/${id}`); termCache.value = { ...termCache.value, [id]: d.case_terminals || {} } } catch { termCache.value = { ...termCache.value, [id]: {} } } }))
-}
-watch(data, d => { if (d?.cases?.length) ensureTerminals(d.cases) }, { immediate: true })
-const termOf = r => (termCache.value[r.task_id] || {})[r.uid] || ''
-const rows = computed(() => {
-  const list = data.value?.cases || []
-  const t = terminal.value || scope.terminal
-  return list.filter(r => !t || termOf(r) === t)
-})
+// 端：接口每条带 terminal，筛选也在后端做（原来逐个任务拉整份任务详情来补端，再在当前页上筛，总数与分页对不上）
+const termOf = r => r.terminal || ''
+const rows = computed(() => data.value?.cases || [])
 const termTabs = computed(() => {
-  const list = data.value?.cases || []
-  const counts = {}
-  for (const r of list) { const t = termOf(r) || 'other'; counts[t] = (counts[t] || 0) + 1 }
-  return [{ key: '', label: '全部端', count: list.length }, ...orderTerminalKeys(Object.keys(counts)).map(k => ({ key: k, label: terminalLabel(k), count: counts[k] }))]
+  const counts = data.value?.terminal_counts || {}
+  return [{ key: '', label: '全部端', count: Object.values(counts).reduce((s, n) => s + n, 0) }, ...orderTerminalKeys(Object.keys(counts)).map(k => ({ key: k, label: terminalLabel(k), count: counts[k] }))]
 })
 const cols = [{ key: 'case_id', title: '编号', w: '150px' }, { key: 'title', title: '标题' }, { key: 'keywords', title: '关键词', w: '170px' }, { key: 'module', title: '模块', w: '150px' }, { key: 'priority', title: '优先级', w: '64px' }, { key: 'source', title: '来源', w: '84px' }, { key: 'project', title: '项目', w: '120px' }, { key: 'terminal', title: '端', w: '90px' }, { key: 'review', title: '状态', w: '96px' }, { key: 'exec', title: '最近执行', w: '150px' }, { key: 'version', title: '版本', w: '56px' }]
 const canDeleteAny = computed(() => auth.has('data.delete'))
@@ -129,7 +117,7 @@ function exportMenu() { return [{ label: '按任务导出 xlsx / csv / xmind', h
       <button v-if="canDeleteAny" type="button" class="btn small danger" @click="batchDelete">删除（入回收站）</button>
       <button type="button" class="btn small" @click="selected = new Set()">取消全选</button>
     </div>
-    <TgTable :cols="cols" :rows="rows" row-key="uid" :loading="loading" clickable selectable v-model:selected="selected" :active-key="drawer.open ? drawer.row?.uid : null" :empty="data?.total ? '当前端没有用例' : (anyFilter || scope.module ? '没有符合筛选条件的正式用例' : '没有正式用例（用例须在任务的用例审核页通过后才会进入用例库）')" @row-click="openRow">
+    <TgTable :cols="cols" :rows="rows" row-key="uid" :loading="loading" clickable selectable v-model:selected="selected" :active-key="drawer.open ? drawer.row?.uid : null" :empty="anyFilter || scope.module || terminal || scope.terminal ? '没有符合筛选条件的正式用例' : '没有正式用例（用例须在任务的用例审核页通过后才会进入用例库）'" @row-click="openRow">
       <template #cell-case_id="{ row }"><span class="mono">{{ row.case_id }}</span></template>
       <template #cell-title="{ row }"><span style="font-weight:600">{{ row.title }}</span></template>
       <template #cell-keywords="{ row }"><span v-for="k in kwList(row.keywords)" :key="k" class="tag cl-kw" title="点击按这个关键词查询" @click.stop="pickKeyword(k)">{{ k }}</span><span v-if="!kwList(row.keywords).length" class="muted" title="这条用例没有填关键词；到所属任务的用例审核页可以补">—</span></template>

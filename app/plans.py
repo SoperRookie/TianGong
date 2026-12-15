@@ -40,11 +40,16 @@ class PlanStore:
         self._plans: dict[str, dict] = self._doc.load_all()
 
     def _persist(self, plan: dict) -> None:
-        self._doc.put(plan["plan_id"], plan)
+        self._doc.put_async(plan["plan_id"], plan)
 
     def save(self, plan: dict) -> None:
         self._plans[plan["plan_id"]] = plan
         self._persist(plan)
+
+    @property
+    def rev(self) -> int:
+        """计划数据的版本号（每次保存 / 删除加一），做缓存的地方用。"""
+        return self._doc.rev
 
     def get(self, plan_id: str) -> dict | None:
         return self._plans.get(plan_id)
@@ -109,7 +114,7 @@ class PlanStore:
         if plan["runs"] and not force:
             raise PlanError("计划已有执行记录，不可删除，请改为归档")
         self._plans.pop(plan_id)
-        self._doc.remove(plan_id)
+        self._doc.remove_async(plan_id)
 
 
 # ---- 用例快照（12 章 / M3 冻结约定「快照引用方式」）----
